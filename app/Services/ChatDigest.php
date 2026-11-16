@@ -163,7 +163,7 @@ class ChatDigest
                 'heading' => $total . ' unread ' . ($total === 1 ? 'message' : 'messages'),
                 'intro' => 'You have unread messages from <strong>' . e($who) . '</strong> that have been waiting a little while.',
                 'details' => $details,
-                'cta' => ['text' => 'Open chat', 'url' => function_exists('frontendUrl') ? frontendUrl('/v2/chat') : url('/')],
+                'cta' => ['text' => 'Open chat', 'url' => function_exists('frontendUrl') ? frontendUrl('/chat') : url('/')],
                 'signoff' => 'You only get this when messages stay unread - mute a chat inside Archilance to stop hearing about it.',
             ], 'chat_message');
 

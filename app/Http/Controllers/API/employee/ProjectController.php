@@ -484,6 +484,14 @@ class ProjectController extends Controller
             $project = Project::with(['customer:id,name,profile_pic'])->findOrFail($id);
             return response()->json($project);
         }
+        // Task list only (id / parent / title / status), no hours: used by the tracker's Quick task "add under" picker
+        if ($request->boolean('tree')) {
+            $project = Project::select('id', 'project_name')->findOrFail($id);
+            $project->setRelation('allTasks', ProjectTask::where('project_id', $project->id)
+                ->orderBy('id')
+                ->get(['id', 'parent_task_id', 'task_title', 'task_status']));
+            return response()->json($project);
+        }
         $project = Project::with([
             'projectAssignees',
             'projectAssignees.user',
@@ -511,6 +519,14 @@ class ProjectController extends Controller
         if (!empty($allTaskIds)) {
             // 1. ONE query: all sessions for all tasks in this project
             $sessionsQuery = WorkSession::whereIn('task_id', $allTaskIds);
+
+            // Optional: only these employees' time (the job's "Time logged" panel filter). Absent = everyone, as before.
+            $onlyUserIds = array_values(array_filter(array_map('intval', is_array($request->summary_user_ids)
+                ? $request->summary_user_ids
+                : explode(',', (string) $request->summary_user_ids))));
+            if (!empty($onlyUserIds)) {
+                $sessionsQuery->whereIn('user_id', $onlyUserIds);
+            }
 
             if ($startDateFilter && $endDateFilter) {
                 $sessionsQuery->where(function ($q) use ($startDateFilter, $endDateFilter) {
@@ -609,6 +625,15 @@ class ProjectController extends Controller
         }
 
         $project->tasks_hours_summary = $parentTasksWithHours;
+
+        // Everyone who has logged time on this job (feeds the employee filter; unaffected by the filters themselves,
+        // so the choices do not shrink while filtering). Former employees are included.
+        $project->summary_people = !empty($allTaskIds)
+            ? User::withTrashed()
+                ->whereIn('id', WorkSession::whereIn('task_id', $allTaskIds)->select('user_id'))
+                ->orderBy('name')
+                ->get(['id', 'name', 'profile_pic'])
+            : [];
 
         return response()->json($project);
     }

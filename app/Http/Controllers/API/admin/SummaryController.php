@@ -248,7 +248,20 @@ class SummaryController extends Controller
             }
 
             $userId = $session->user_id;
-            $employeeSeconds[$userId] ??= ['worked' => 0, 'idle' => 0, 'manual' => 0, 'worked_excl_today' => 0];
+            $employeeSeconds[$userId] ??= ['worked' => 0, 'idle' => 0, 'manual' => 0, 'worked_excl_today' => 0, 'manual_excl_today' => 0];
+
+            // Manual time is typed in by hand, not tracked, so it is kept OUT of every performance figure here
+            // (worked hours, idle, averages, project and customer hours). It is only counted on its own, as an
+            // informational "manual" number.
+            if ($session->type === 'Manual') {
+                $employeeSeconds[$userId]['manual'] += $workedSeconds;
+                if ($session->start_date !== $today->toDateString()) {
+                    $employeeSeconds[$userId]['manual_excl_today'] += $workedSeconds;
+                }
+                $totalManual += $workedSeconds;
+                continue;
+            }
+
             $employeeSeconds[$userId]['worked'] += $workedSeconds;
             $employeeSeconds[$userId]['idle'] += $idleSeconds;
 
@@ -265,11 +278,6 @@ class SummaryController extends Controller
 
             $totalWorked += $workedSeconds;
             $totalIdle += $idleSeconds;
-
-            if ($session->type === 'Manual') {
-                $employeeSeconds[$userId]['manual'] += $workedSeconds;
-                $totalManual += $workedSeconds;
-            }
 
             if ($session->task_id && isset($taskProjectMap[$session->task_id])) {
                 $projectId = $taskProjectMap[$session->task_id];
@@ -316,6 +324,7 @@ class SummaryController extends Controller
                 $leaveDays = $approvedLeaveDaysByUser[$userId] ?? 0;
                 $expectedDays = max(1, $totalRangeDays - $leaveDays);
                 $avgNumeratorSeconds = $rangeIncludesToday ? $secs['worked_excl_today'] : $secs['worked'];
+                $manualNumerator = $rangeIncludesToday ? ($secs['manual_excl_today'] ?? 0) : $secs['manual'];
                 return [
                     'user_id' => (int) $userId,
                     'name' => $user->name ?? 'Unknown',
@@ -327,6 +336,9 @@ class SummaryController extends Controller
                     'leave_days_excluded' => $leaveDays,
                     'expected_days' => $expectedDays,
                     'avg_seconds_per_day' => (int) round($avgNumeratorSeconds / $expectedDays),
+                    // the same average over the same days, for manual-only and for both together
+                    'manual_avg_seconds_per_day' => (int) round($manualNumerator / $expectedDays),
+                    'overall_avg_seconds_per_day' => (int) round(($avgNumeratorSeconds + $manualNumerator) / $expectedDays),
                 ];
             })
             ->sortByDesc('worked_seconds')
@@ -591,6 +603,9 @@ class SummaryController extends Controller
             ->get(['id', 'name', 'profile_pic']);
 
         $todaysSessions = WorkSession::where('start_date', $today->toDateString())
+            ->where(function ($q) {
+                $q->whereNull('type')->orWhere('type', '!=', 'Manual');
+            })
             ->get(['user_id', 'end_time']);
 
         $byUser = $todaysSessions->groupBy('user_id');
@@ -646,6 +661,9 @@ class SummaryController extends Controller
         }
 
         $lastWorked = WorkSession::whereIn('user_id', $employees->pluck('id'))
+            ->where(function ($q) {
+                $q->whereNull('type')->orWhere('type', '!=', 'Manual');
+            })
             ->select('user_id', DB::raw('MAX(start_date) as last_date'))
             ->groupBy('user_id')
             ->pluck('last_date', 'user_id');
@@ -744,7 +762,7 @@ class SummaryController extends Controller
         [$from, $to] = $this->resolveRange($request);
 
         $sessions = WorkSession::query()
-            ->select('id', 'start_date', 'start_time', 'end_date', 'end_time')
+            ->select('id', 'start_date', 'start_time', 'end_date', 'end_time', 'type')
             ->where('user_id', $employeeId)
             ->where(function ($q) use ($from, $to) {
                 $q->whereBetween('start_date', [$from->toDateString(), $to->toDateString()])
@@ -759,8 +777,10 @@ class SummaryController extends Controller
             ->get();
 
         $today = Carbon::today();
-        $totalWorked = 0;
+        $totalWorked = 0;      // tracked (non-manual) time
         $workedExclToday = 0;
+        $manualTotal = 0;      // manual (typed-in) time, kept apart
+        $manualExclToday = 0;
 
         if ($sessions->isNotEmpty()) {
             $sessionIds = $sessions->pluck('id');
@@ -797,9 +817,16 @@ class SummaryController extends Controller
                 $duration = (int) abs($clampedEnd->diffInSeconds($clampedStart));
                 $workedSeconds = max(0, $duration - $idleSeconds);
 
-                $totalWorked += $workedSeconds;
-                if ($session->start_date !== $today->toDateString()) {
-                    $workedExclToday += $workedSeconds;
+                if ($session->type === 'Manual') {
+                    $manualTotal += $workedSeconds;
+                    if ($session->start_date !== $today->toDateString()) {
+                        $manualExclToday += $workedSeconds;
+                    }
+                } else {
+                    $totalWorked += $workedSeconds;
+                    if ($session->start_date !== $today->toDateString()) {
+                        $workedExclToday += $workedSeconds;
+                    }
                 }
             }
         }
@@ -815,14 +842,21 @@ class SummaryController extends Controller
 
         $expectedDays = max(1, $totalRangeDays - $leaveDays);
         $avgNumeratorSeconds = $rangeIncludesToday ? $workedExclToday : $totalWorked;
+        $manualNumerator = $rangeIncludesToday ? $manualExclToday : $manualTotal;
 
+        // All three use the SAME day count (weekdays, minus today if it is still running, minus approved leave).
         return response()->json([
             'range' => ['from' => $from->toDateString(), 'to' => $to->toDateString()],
+            // the original keys stay exactly as they were: tracked (non-manual) time only
             'worked_seconds' => $totalWorked,
             'leave_days_excluded' => $leaveDays,
             'expected_days' => $expectedDays,
             'avg_seconds_per_day' => (int) round($avgNumeratorSeconds / $expectedDays),
             'range_includes_today' => $rangeIncludesToday,
+            // new: the three views side by side
+            'tracked' => ['worked_seconds' => $totalWorked, 'avg_seconds_per_day' => (int) round($avgNumeratorSeconds / $expectedDays)],
+            'manual' => ['worked_seconds' => $manualTotal, 'avg_seconds_per_day' => (int) round($manualNumerator / $expectedDays)],
+            'overall' => ['worked_seconds' => $totalWorked + $manualTotal, 'avg_seconds_per_day' => (int) round(($avgNumeratorSeconds + $manualNumerator) / $expectedDays)],
         ]);
     }
 

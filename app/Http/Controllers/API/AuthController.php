@@ -87,11 +87,24 @@ class AuthController extends Controller
 
         $token = $user->createToken('auth_token')->plainTextToken;
 
+        // Tells the portal whether to show the Hiring menu (display only; the Hiring API checks again). Added after the
+        // save above, so it is never written to the database.
+        $user->setAttribute('hiring_access', self::hiringAccess($user));
+
         return response()->json([
             'access_token' => $token,
             'token_type' => 'Bearer',
             'user' => $user
         ]);
+    }
+
+    private static function hiringAccess(User $user): bool
+    {
+        try {
+            return \App\Services\HiringSetup::ready() && \App\Support\HiringAccess::canManage($user);
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
 
@@ -159,7 +172,10 @@ class AuthController extends Controller
 
     public function me(Request $request)
     {
-        return response()->json($request->user());
+        $user = $request->user();
+        $user->setAttribute('hiring_access', self::hiringAccess($user));
+
+        return response()->json($user);
     }
 
     public function updateProfile(Request $request)

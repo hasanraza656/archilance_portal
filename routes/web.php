@@ -61,8 +61,13 @@ Route::get('/onedrive-image', function (Request $request) {
             default => 'application/octet-stream',
         };
 
+        // CORS: the work-diary "Export PDF" draws these pictures onto a canvas, which the browser only allows when the
+        // image is served with this header. (Static /storage files get it from .htaccess; this route is PHP, so it
+        // has to send it itself.) Screenshots are not secret from anyone who has the link, same as the static ones.
         return response($contents)
-            ->header('Content-Type', $mime);
+            ->header('Content-Type', $mime)
+            ->header('Access-Control-Allow-Origin', '*')
+            ->header('Cross-Origin-Resource-Policy', 'cross-origin');
 
     } catch (\Throwable $e) {
         // \Throwable, not \Exception: a PHP Error (bad method call, memory

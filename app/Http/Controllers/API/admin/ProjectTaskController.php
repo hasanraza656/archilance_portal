@@ -150,7 +150,7 @@ class ProjectTaskController extends Controller
     }
 
     // ✅ Show single task
-    public function show($id)
+    public function show(Request $request, $id)
     {
         $task = ProjectTask::with([
             'assignees',
@@ -171,7 +171,17 @@ class ProjectTaskController extends Controller
         // A parent task's time includes everything logged on its sub-tasks, at any depth —
         // otherwise a parent whose people only ever tracked on sub-tasks showed 0h.
         $treeIds = $this->taskTreeIds((int) $task->id);
-        $allSessions = WorkSession::whereIn('task_id', $treeIds)->get();
+        $sessionsQuery = WorkSession::whereIn('task_id', $treeIds);
+    // Optional date filter for the "Time logged" panel (same idea as the job page): only sessions that touch the range.
+    $rangeFrom = preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $request->query('summary_start_date')) ? $request->query('summary_start_date') : null;
+    $rangeTo = preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) $request->query('summary_end_date')) ? $request->query('summary_end_date') : null;
+    if ($rangeFrom) {
+        $sessionsQuery->whereRaw('COALESCE(end_date, start_date) >= ?', [$rangeFrom]);
+    }
+    if ($rangeTo) {
+        $sessionsQuery->whereDate('start_date', '<=', $rangeTo);
+    }
+    $allSessions = $sessionsQuery->get();
 
         // 2. ONE query: all adjustments for those sessions
         $allSessionIds = $allSessions->pluck('id')->toArray();

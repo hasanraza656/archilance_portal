@@ -34,7 +34,7 @@ class TaskCommentController extends Controller
     }
 
     // 🔹 Pagination (normal messages)
-    $comments = $query->with(['commentAttachments', 'replies', 'replies.sender'])
+    $comments = $query->with(['commentAttachments', 'replies', 'replies.sender', 'replies.commentAttachments'])
         ->orderBy('created_at', 'desc')
         ->paginate(10);
 
@@ -52,7 +52,8 @@ class TaskCommentController extends Controller
             'sender',
             'commentAttachments',
             'replies',
-            'replies.sender'
+            'replies.sender',
+            'replies.commentAttachments'
         ])
         ->where('task_id', $request->task_id)
         ->where('allowed_customer', 0)
@@ -81,7 +82,7 @@ class TaskCommentController extends Controller
         }
 
         // 1. Order by latest first
-        $comments = $query->with(['commentAttachments', 'replies', 'replies.sender'])
+        $comments = $query->with(['commentAttachments', 'replies', 'replies.sender', 'replies.commentAttachments'])
             ->where('allowed_customer', 1)
             ->orderBy('created_at', 'desc')
             ->paginate(10);
@@ -142,6 +143,9 @@ class TaskCommentController extends Controller
             }
         }
     
+    // The notifications (in-app, @mention emails, pushes) are sent AFTER the reply, so sending never waits on mail or Firebase.
+    dispatch(function () use ($request, $taggedUsers, $comment) {
+        try {
         $notifyMessage = $request->comment_message ?? "Sent an attachment";
         $senderName    = Auth::user()->name;
 
@@ -202,6 +206,11 @@ class TaskCommentController extends Controller
             }
         }
     
+        } catch (\Throwable $e) {
+            \Log::warning('Comment notifications failed: ' . $e->getMessage());
+        }
+    })->afterResponse();
+
         return response()->json(['message' => 'Comment added.', 'comment' => $comment]);
     }
 
@@ -329,7 +338,8 @@ class TaskCommentController extends Controller
     {
         $userId = Auth::user()->id ?? null;
 
-        $comment = TaskComment::with(['sender', 'replies', 'replies.commentAttachments', 'replies.sender', 'commentAttachments'])
+        $comment = TaskComment::with(['sender', 'replies', 'replies.commentAttachments', 'replies.sender',
+            'replies.commentAttachments', 'commentAttachments'])
             ->findOrFail($id);
 
         // Mark as read (optional)

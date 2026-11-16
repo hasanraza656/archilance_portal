@@ -27,33 +27,160 @@ class ChatCore
 
     /* --------------------------------- people --------------------------------- */
 
-    /** user_role ids the given user may start a 1:1 chat with (same rules the old chat list used). */
-    public static function peerRoles(User $me): ?array
+    /** Customers (4) and the people on their team (5). */
+    public static function isCustomerSide(User $user): bool
+    {
+        return in_array((int) $user->user_role, [4, 5], true);
+    }
+
+    /**
+     * The customers a customer-side person belongs to: a customer is their own; a team member is on every customer
+     * team that approved them.
+     *
+     * @return array<int, int>
+     */
+    public static function customerIdsOf(User $u): array
+    {
+        if ((int) $u->user_role === 4) {
+            return [(int) $u->id];
+        }
+
+        return DB::table('customer_teams')->where('status', 'Approved')
+            ->where(fn ($q) => $q->where('team_user_id', $u->id)->orWhere('email', $u->email))
+            ->pluck('customer_id')->map(fn ($v) => (int) $v)->filter()->unique()->values()->all();
+    }
+
+    /** Ids of the projects (not deleted) that belong to these customers. */
+    private static function projectIdsOfCustomers(array $customerIds): array
+    {
+        if (!$customerIds) {
+            return [];
+        }
+
+        return DB::table('projects')->whereIn('customer_id', $customerIds)->whereNull('deleted_at')->pluck('id')->map(fn ($v) => (int) $v)->all();
+    }
+
+    /** Staff working on these projects: assigned to the project itself, or to any task inside it. */
+    private static function staffOnProjects(array $projectIds): array
+    {
+        if (!$projectIds) {
+            return [];
+        }
+        $onProject = DB::table('project_assignees')->whereIn('project_id', $projectIds)->pluck('employee_id');
+        $onTask = DB::table('task_assignees as ta')->join('project_tasks as pt', 'pt.id', '=', 'ta.task_id')
+            ->whereIn('pt.project_id', $projectIds)->whereNull('pt.deleted_at')->pluck('ta.employee_id');
+
+        return $onProject->merge($onTask)->map(fn ($v) => (int) $v)->filter()->unique()->values()->all();
+    }
+
+    /** Keep only real, active people a customer-side chat may involve (never the owner account, id 1). */
+    private static function validPeople(array $ids, array $roles): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
+        if (!$ids) {
+            return [];
+        }
+
+        return DB::table('users')->whereIn('id', $ids)->whereIn('user_role', $roles)->where('id', '!=', 1)->whereNull('deleted_at')
+            ->pluck('id')->map(fn ($v) => (int) $v)->all();
+    }
+
+    /**
+     * Who a customer (or customer team member) may chat with: the admins (not the owner account), the employees
+     * working on their projects, and their own team (the customer for a team member, the team for a customer).
+     *
+     * @return array<int, int>
+     */
+    public static function customerSidePeerIds(User $me): array
+    {
+        $customerIds = self::customerIdsOf($me);
+        $ids = DB::table('users')->where('user_role', 2)->whereNull('deleted_at')->pluck('id')->all();
+        if ($customerIds) {
+            $ids = array_merge($ids, self::staffOnProjects(self::projectIdsOfCustomers($customerIds)));
+            $ids = array_merge($ids, DB::table('customer_teams')->whereIn('customer_id', $customerIds)->where('status', 'Approved')->pluck('team_user_id')->all());
+            if ((int) $me->user_role === 5) {
+                $ids = array_merge($ids, $customerIds);
+            }
+        }
+
+        return array_values(array_diff(self::validPeople($ids, [2, 3, 4, 5, 6, 7]), [(int) $me->id]));
+    }
+
+    /**
+     * The customers (and their team members) a staff member works for, through the projects they are on. Staff
+     * can talk to them, and see their replies, only through that link.
+     *
+     * @return array<int, int>
+     */
+    public static function customerSidePeerIdsOfStaff(User $me): array
+    {
+        $projects = DB::table('project_assignees')->where('employee_id', $me->id)->pluck('project_id')
+            ->merge(DB::table('task_assignees as ta')->join('project_tasks as pt', 'pt.id', '=', 'ta.task_id')
+                ->where('ta.employee_id', $me->id)->whereNull('pt.deleted_at')->pluck('pt.project_id'))
+            ->unique()->values()->all();
+        if (!$projects) {
+            return [];
+        }
+        $customerIds = DB::table('projects')->whereIn('id', $projects)->whereNull('deleted_at')->pluck('customer_id')->filter()->unique()->values()->all();
+        if (!$customerIds) {
+            return [];
+        }
+        $team = DB::table('customer_teams')->whereIn('customer_id', $customerIds)->where('status', 'Approved')->pluck('team_user_id')->all();
+
+        return self::validPeople(array_merge($customerIds, $team), [4, 5]);
+    }
+
+    /** Restricts a User query to the people $me may start or continue a 1:1 chat with. */
+    public static function scopePeers($query, User $me): void
     {
         $role = (int) $me->user_role;
         if (in_array($role, [1, 2], true)) {
-            return null; // everyone
+            if ((int) $me->id === 1) {
+                $query->whereNotIn('user_role', [4, 5]); // customers cannot reach the owner account, so it does not list them
+            }
+
+            return;
         }
         if (in_array($role, [3, 6, 7], true)) {
-            return self::STAFF_ROLES;
-        }
+            $linked = self::customerSidePeerIdsOfStaff($me);
+            $query->where(function ($q) use ($linked) {
+                $q->whereIn('user_role', self::STAFF_ROLES);
+                if ($linked) {
+                    $q->orWhereIn('id', $linked);
+                }
+            });
 
-        return [2]; // customers and their team members: admins only
+            return;
+        }
+        $query->whereIn('id', self::customerSidePeerIds($me) ?: [0]);
     }
 
+    /** One direction of "may talk to": does the first person's own list contain the other? */
+    private static function listsPerson(User $me, User $other): bool
+    {
+        if ((int) $me->id === (int) $other->id) {
+            return false;
+        }
+        $mine = (int) $me->user_role;
+        $theirs = (int) $other->user_role;
+        if (in_array($mine, [1, 2], true)) {
+            return !((int) $me->id === 1 && in_array($theirs, [4, 5], true));
+        }
+        if (in_array($mine, [3, 6, 7], true)) {
+            if (in_array($theirs, self::STAFF_ROLES, true)) {
+                return true;
+            }
+
+            return in_array($theirs, [4, 5], true) && in_array((int) $other->id, self::customerSidePeerIdsOfStaff($me), true);
+        }
+
+        return in_array((int) $other->id, self::customerSidePeerIds($me), true);
+    }
+
+    /** Both sides must list each other (a customer cannot be messaged by an employee who is not on their project). */
     public static function canChatWith(User $me, User $other): bool
     {
-        if ($me->id === $other->id) {
-            return false;
-        }
-        $roles = self::peerRoles($me);
-        if ($roles !== null && !in_array((int) $other->user_role, $roles, true)) {
-            return false;
-        }
-        // The other side must also be allowed to talk to me (a customer cannot be messaged by an employee).
-        $theirs = self::peerRoles($other);
-
-        return $theirs === null || in_array((int) $me->user_role, $theirs, true);
+        return self::listsPerson($me, $other) && self::listsPerson($other, $me);
     }
 
     public static function isStaff(User $user): bool

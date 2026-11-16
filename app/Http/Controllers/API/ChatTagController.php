@@ -57,6 +57,9 @@ class ChatTagController extends Controller
         }
 
         $user = Auth::user();
+        if (\App\Services\ChatCore::isCustomerSide($user)) {
+            return response()->json([]); // tagging internal tasks and projects is for the team
+        }
         $q = trim((string) $request->query('q', ''));
         $like = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $q) . '%';
         $all = $this->seesAll($user);
@@ -99,6 +102,9 @@ class ChatTagController extends Controller
         }
 
         $user = Auth::user();
+        if (\App\Services\ChatCore::isCustomerSide($user)) {
+            return response()->json(['message' => 'Not available.', 'forbidden' => true], 403);
+        }
         $plain = fn ($html) => ($t = trim(preg_replace('/\s+/', ' ', strip_tags((string) $html)))) === '' ? null : (mb_strlen($t) > 280 ? mb_substr($t, 0, 280) . '…' : $t);
         $people = function ($ids) {
             return DB::table('users')->whereIn('id', $ids)->get(['id', 'name', 'profile_pic'])->keyBy('id');

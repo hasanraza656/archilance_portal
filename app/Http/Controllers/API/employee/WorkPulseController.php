@@ -35,7 +35,7 @@ class WorkPulseController extends Controller
 
         $sessions = WorkSession::where('user_id', $user->id)
             ->whereBetween('start_date', [$lastWeekStart->toDateString(), $today->toDateString()])
-            ->get(['id', 'start_date', 'start_time', 'end_date', 'end_time']);
+            ->get(['id', 'start_date', 'start_time', 'end_date', 'end_time', 'type']);
 
         $adjustments = $sessions->isEmpty()
             ? collect()
@@ -46,8 +46,10 @@ class WorkPulseController extends Controller
 
         // Every day in range starts at zero so the client gets a dense list.
         $perDay = [];
+        $manualPerDay = [];
         for ($d = $lastWeekStart->copy(); $d->lte($today); $d->addDay()) {
             $perDay[$d->toDateString()] = 0;
+            $manualPerDay[$d->toDateString()] = 0;
         }
 
         $now = Carbon::now();
@@ -79,7 +81,11 @@ class WorkPulseController extends Controller
                 continue;
             }
 
-            $perDay[$day] += $this->sessionWorkedSeconds($adjustments->get($session->id, collect()), $start, $end);
+            $seconds = $this->sessionWorkedSeconds($adjustments->get($session->id, collect()), $start, $end);
+            $perDay[$day] += $seconds;
+            if ($session->type === 'Manual') {
+                $manualPerDay[$day] += $seconds; // already inside worked_seconds; sent separately so the tracker can split it
+            }
         }
 
         return response()->json([
@@ -88,7 +94,7 @@ class WorkPulseController extends Controller
             'week_start' => $weekStart->toDateString(),
             'last_week_start' => $lastWeekStart->toDateString(),
             'days' => collect($perDay)
-                ->map(fn ($seconds, $date) => ['date' => $date, 'worked_seconds' => (int) $seconds])
+                ->map(fn ($seconds, $date) => ['date' => $date, 'worked_seconds' => (int) $seconds, 'manual_seconds' => (int) ($manualPerDay[$date] ?? 0)])
                 ->values(),
             'leave_dates' => $this->leaveDates($user->id, $lastWeekStart, $today),
         ]);

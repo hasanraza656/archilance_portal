@@ -27,7 +27,7 @@ class ChatInsights
     public function forPair(User $me, User $other): array
     {
         $presence = DB::table('chat_presence')->where('user_id', $other->id)->value('last_seen_at');
-        $online = $presence && Carbon::parse($presence)->gt(now()->subMinutes(2));
+        $online = ($presence && Carbon::parse($presence)->gt(now()->subMinutes(2))) || in_array((int) $other->id, CallSignal::onlineIds(), true);
 
         $out = [
             'profile' => [

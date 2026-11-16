@@ -22,13 +22,13 @@ class ProjectChatController extends Controller
             'attachments.*'=> 'nullable|file|max:10240', // 10MB
         ]);
 
-        $chat = ProjectChat::create([
+        $chat = ProjectChat::create(array_merge([
             'project_id' => $request->project_id,
             'sender_id'  => Auth::id(),
             'is_admin'   => false, // Customer sending
             'message'    => $request->message,
             'allowed_customer' => 1
-        ]);
+        ], \Schema::hasColumn('project_chats', 'reply_to') ? ['reply_to' => (int) ($request->reply_to ?? 0)] : []));
 
         // Handle attachments
         if ($request->hasFile('attachments')) {

@@ -369,6 +369,11 @@ if (!function_exists('commentAddedNotification')) {
                 $details[] = ['label' => 'Status', 'badge' => ['text' => $task->task_status, 'kind' => 'status']];
             }
 
+            // Only an @mention is emailed straight away; everything else is covered by the unread digest (ThreadDigest).
+            if (!$isTagged) {
+                continue;
+            }
+
             sendNotificationEmail($user_data, 'New comment on “' . $task->task_title . '” — Archilance', [
                 'emoji'       => '🗨️',
                 'heading'     => $isTagged ? 'You were mentioned' : 'New comment',

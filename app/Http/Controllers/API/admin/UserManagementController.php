@@ -107,6 +107,42 @@ class UserManagementController extends Controller
      *
      * Applied with its own group, so it can only narrow what the visibility rules already allow.
      */
+    /**
+     * Permanent / part-time. Opt-in like gender and hire end date: written only when the request carries a valid value
+     * AND the column exists (System settings -> Update database), so an older client can never blank it.
+     */
+    private function employmentTypeData(Request $request): array
+    {
+        if (!$request->has('employment_type') || !\Illuminate\Support\Facades\Schema::hasColumn('users', 'employment_type')) {
+            return [];
+        }
+        $v = strtolower(trim((string) $request->input('employment_type')));
+
+        return in_array($v, ['permanent', 'part_time'], true) ? ['employment_type' => $v] : [];
+    }
+
+    /** Optional ?employment_type=permanent|part_time (or both, comma separated). A person with no value counts as permanent. */
+    private function applyEmploymentTypeFilter($query, Request $request): void
+    {
+        if (!$request->filled('employment_type') || !\Illuminate\Support\Facades\Schema::hasColumn('users', 'employment_type')) {
+            return;
+        }
+        $wanted = collect(explode(',', (string) $request->input('employment_type')))
+            ->map(fn ($t) => strtolower(trim($t)))
+            ->filter(fn ($t) => in_array($t, ['permanent', 'part_time'], true))
+            ->unique();
+        if ($wanted->isEmpty() || $wanted->count() === 2) {
+            return;
+        }
+        if ($wanted->contains('part_time')) {
+            $query->where('employment_type', 'part_time');
+        } else {
+            $query->where(function ($q) {
+                $q->whereNull('employment_type')->orWhere('employment_type', '!=', 'part_time');
+            });
+        }
+    }
+
     private function applyEmployeeTeamFilter($query, Request $request): void
     {
         if (!$request->filled('employee_team')) {
@@ -198,6 +234,7 @@ class UserManagementController extends Controller
 
         // Optional ?employee_team= filter (no-op when the param is absent).
         $this->applyEmployeeTeamFilter($query, $request);
+        $this->applyEmploymentTypeFilter($query, $request);
 
         // Optional server-side search across the common identity fields. Opt-in: when the
         // `search` param is absent the query is untouched, so a backend-only deploy leaves
@@ -332,6 +369,8 @@ class UserManagementController extends Controller
             // Drives Maternity / Paternity eligibility (LeavePolicy). Optional —
             // null means "not recorded", which the policy treats permissively.
             'gender' => $this->normalizeGender($request->input('gender')),
+            // Associate HR flag: only someone who is not themselves Associate HR may set it (opt-in; column may not exist yet).
+            ...($this->mayChangeAssociateHr($request) ? ['is_associate_hr' => $request->boolean('is_associate_hr') ? 1 : 0] : []),
             'joining_date' => $request->joining_date,
             'probation_period_end_date' => $request->probation_period_end_date,
             'subscription_from' => $request->subscription_from ?? null,
@@ -340,7 +379,7 @@ class UserManagementController extends Controller
             // 1 = "contract already accepted" (login allowed immediately); absent -> 0
             // (gated, must accept the contract before logging in).
             'contract_status' => (int) $request->boolean('contract_status'),
-        ] + $this->hireEndDateData($request));
+        ] + $this->hireEndDateData($request) + $this->employmentTypeData($request));
 
         return response()->json($user, 201);
     }
@@ -399,6 +438,10 @@ class UserManagementController extends Controller
 
         // Same opt-in treatment for gender: an older portal that knows nothing
         // about the field must not blank it out every time somebody edits a user.
+        if ($this->mayChangeAssociateHr($request)) {
+            $updateData['is_associate_hr'] = $request->boolean('is_associate_hr') ? 1 : 0;
+        }
+
         if ($request->has('gender')) {
             $updateData['gender'] = $this->normalizeGender($request->input('gender'));
         }
@@ -419,6 +462,7 @@ class UserManagementController extends Controller
         }
 
         $updateData += $this->hireEndDateData($request);
+        $updateData += $this->employmentTypeData($request);
 
         $user->update($updateData);
     
@@ -444,5 +488,21 @@ class UserManagementController extends Controller
 
         return response()->json(['message' => 'Joining date updated successfully']);
 
+    }
+
+    /**
+     * Whether this request may write users.is_associate_hr: the form sent the field, the column exists (database update
+     * applied), and the person editing is not Associate HR themselves (they must not be able to lift their own limits).
+     */
+    private function mayChangeAssociateHr(Request $request): bool
+    {
+        if (!$request->has('is_associate_hr')) {
+            return false;
+        }
+        if ($request->user() && $request->user()->is_associate_hr) {
+            return false;
+        }
+
+        return \Illuminate\Support\Facades\Schema::hasColumn('users', 'is_associate_hr');
     }
 }

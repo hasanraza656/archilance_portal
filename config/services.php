@@ -56,5 +56,10 @@ return [
         'relay_secret' => env('ONEDRIVE_RELAY_SECRET'),
     ],
 
+    // ArchX live classes store their recordings here (the OneDrive login stays in this app).
+    'classes' => [
+        'secret' => env('CLASSES_SHARED_SECRET'),
+    ],
+
 
 ];

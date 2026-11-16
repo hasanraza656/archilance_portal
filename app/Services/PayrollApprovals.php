@@ -106,7 +106,7 @@ class PayrollApprovals
                 'quote' => $req->message ?: null,
                 'quoteAuthor' => $req->message ? $requester->name : null,
                 'details' => $details,
-                'cta' => ['text' => 'Review & approve', 'url' => frontendUrl('/v2/payroll/' . $run->id)],
+                'cta' => ['text' => 'Review & approve', 'url' => frontendUrl('/payroll/' . $run->id)],
                 'signoff' => 'You can approve it as it is, change anything first, or send it back with a note.',
             ], $pdfBytes, $pdfName);
 
@@ -166,7 +166,7 @@ class PayrollApprovals
                 ['label' => 'Net payable', 'value' => 'PKR ' . self::money($req->total_net)],
                 ['label' => 'Decision', 'badge' => ['text' => $badge, 'kind' => 'status']],
             ],
-            'cta' => ['text' => 'Open payroll', 'url' => frontendUrl('/v2/payroll/' . $run->id)],
+            'cta' => ['text' => 'Open payroll', 'url' => frontendUrl('/payroll/' . $run->id)],
         ]);
 
         try {

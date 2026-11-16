@@ -499,6 +499,14 @@ class ProjectController extends Controller
             // 1. ONE query: all sessions for all tasks in this project
             $sessionsQuery = WorkSession::whereIn('task_id', $allTaskIds);
 
+            // Optional: only these employees' time (the job's "Time logged" panel filter). Absent = everyone, as before.
+            $onlyUserIds = array_values(array_filter(array_map('intval', is_array($request->summary_user_ids)
+                ? $request->summary_user_ids
+                : explode(',', (string) $request->summary_user_ids))));
+            if (!empty($onlyUserIds)) {
+                $sessionsQuery->whereIn('user_id', $onlyUserIds);
+            }
+
             if ($startDateFilter && $endDateFilter) {
                 $sessionsQuery->where(function ($q) use ($startDateFilter, $endDateFilter) {
                     $q->whereBetween('start_date', [$startDateFilter, $endDateFilter])
@@ -596,6 +604,15 @@ class ProjectController extends Controller
         }
 
         $project->tasks_hours_summary = $parentTasksWithHours;
+
+        // Everyone who has logged time on this job (feeds the employee filter; unaffected by the filters themselves,
+        // so the choices do not shrink while filtering). Former employees are included.
+        $project->summary_people = !empty($allTaskIds)
+            ? User::withTrashed()
+                ->whereIn('id', WorkSession::whereIn('task_id', $allTaskIds)->select('user_id'))
+                ->orderBy('name')
+                ->get(['id', 'name', 'profile_pic'])
+            : [];
 
         return response()->json($project);
     }

@@ -55,10 +55,9 @@ class ChatV2Controller extends Controller
         $me = Auth::user();
         $this->touchPresence($me->id);
 
-        $roles = ChatCore::peerRoles($me);
-        $people = User::where('id', '!=', $me->id)
-            ->when($roles !== null, fn ($q) => $q->whereIn('user_role', $roles))
-            ->get(['id', 'name', 'profile_pic', 'user_role', 'employee_type', 'employee_team']);
+        $peerQuery = User::where('id', '!=', $me->id);
+        ChatCore::scopePeers($peerQuery, $me);
+        $people = $peerQuery->get(['id', 'name', 'profile_pic', 'user_role', 'employee_type', 'employee_team']);
 
         /* 1:1 - last message id and unread count per peer, in two queries instead of two per person. */
         $lastIds = collect(DB::select(
@@ -122,6 +121,8 @@ class ChatV2Controller extends Controller
 
         $items = [];
         $now = now();
+        // Anyone with the time tracker (or the portal) connected to the call server counts as online too.
+        $trackerOnline = \App\Services\CallSignal::onlineIds();
 
         foreach ($people as $p) {
             $m = $lastMessages->get($lastIds[$p->id] ?? 0);
@@ -136,7 +137,7 @@ class ChatV2Controller extends Controller
                 'user_role' => (int) $p->user_role,
                 'employee_type' => $p->employee_type,
                 'employee_team' => $p->employee_team,
-                'online' => $seen ? \Illuminate\Support\Carbon::parse($seen)->gt($now->copy()->subMinutes(2)) : false,
+                'online' => ($seen ? \Illuminate\Support\Carbon::parse($seen)->gt($now->copy()->subMinutes(2)) : false) || in_array((int) $p->id, $trackerOnline, true),
                 'last_seen_at' => ChatCore::iso($seen),
                 'last_message' => $shape($m, false),
                 'last_activity_at' => $m ? ChatCore::iso($m->created_at) : null,

@@ -327,6 +327,16 @@ class InterneeRatingController extends Controller
         $ratings = $query->orderBy('rating_date', 'desc')->paginate(20);
 
         $payload = $ratings->toArray();
+        // An internee never learns WHO graded them (removed from the response itself). Managers/admins unaffected.
+        if (!$this->isElevated($user)) {
+            $payload['data'] = array_map(function ($row) use ($user) {
+                if ((int) ($row['internee_id'] ?? 0) === (int) $user->id && (int) ($row['manager_id'] ?? 0) !== (int) $user->id) {
+                    unset($row['manager'], $row['manager_id']);
+                }
+
+                return $row;
+            }, $payload['data']);
+        }
         $payload['eligibility'] = $eligibility; // null for anyone the gate doesn't apply to
 
         return response()->json($payload);
@@ -477,7 +487,12 @@ class InterneeRatingController extends Controller
             return response()->json(['message' => 'Unauthorized'], 403);
         }
 
-        return response()->json(['data' => $rating]);
+        $out = $rating->toArray();
+        if (!$this->isElevated($user) && (int) $rating->internee_id === (int) $user->id && (int) $rating->manager_id !== (int) $user->id) {
+            unset($out['manager'], $out['manager_id']);
+        }
+
+        return response()->json(['data' => $out]);
     }
 
     /**

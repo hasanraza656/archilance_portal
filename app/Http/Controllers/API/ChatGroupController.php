@@ -54,9 +54,6 @@ class ChatGroupController extends Controller
         }
 
         $me = Auth::user();
-        if (!ChatCore::isStaff($me)) {
-            return response()->json(['message' => 'Groups are for the internal team.'], 403);
-        }
 
         $data = $request->validate([
             'name' => 'required|string|min:1|max:120',
@@ -67,7 +64,9 @@ class ChatGroupController extends Controller
         ]);
 
         $memberIds = collect($data['member_ids'] ?? [])->map(fn ($i) => (int) $i)->unique()->reject(fn ($i) => $i === $me->id)->values();
-        $people = User::whereIn('id', $memberIds)->whereIn('user_role', ChatCore::STAFF_ROLES)->get(['id', 'name']);
+        // The internal team groups with the internal team. A customer (or their team member) groups with the people
+        // they can already chat with: admins, the employees on their projects, their own team.
+        $people = $this->eligible($me, $memberIds->all());
 
         $group = DB::transaction(function () use ($data, $me, $people) {
             $group = ChatGroup::create(['name' => trim($data['name']), 'description' => $data['description'] ?? null, 'created_by' => $me->id]);
@@ -162,7 +161,9 @@ class ChatGroupController extends Controller
         }
         $data = $request->validate(['user_ids' => 'required|array|min:1|max:100', 'user_ids.*' => 'integer']);
 
-        $people = User::whereIn('id', $data['user_ids'])->whereIn('user_role', ChatCore::STAFF_ROLES)->get(['id', 'name']);
+        // A group made by a customer keeps to that customer's people, whoever adds to it; an internal group stays internal.
+        $creator = $group->created_by ? User::find($group->created_by) : null;
+        $people = $this->eligible($creator ?: $me, $data['user_ids']);
         $added = [];
 
         foreach ($people as $p) {
@@ -187,7 +188,9 @@ class ChatGroupController extends Controller
             $this->system($group, $me->id, $this->firstName($me) . ' added ' . $this->joinNames($added));
         }
 
-        return response()->json(['message' => $added ? 'Added.' : 'Nobody to add.', 'group' => $this->present($group->fresh(), $me->id)]);
+        $none = $creator && ChatCore::isCustomerSide($creator) ? 'Only people from the group owner\'s own chat list can be added to this group.' : 'Nobody to add.';
+
+        return response()->json(['message' => $added ? 'Added.' : $none, 'group' => $this->present($group->fresh(), $me->id)]);
     }
 
     /** DELETE /api/chat/v2/groups/{id}/members/{userId} - remove someone (admins) or leave (yourself) */
@@ -315,10 +318,23 @@ class ChatGroupController extends Controller
     }
 
     /** The group, its people (each with their colour, role and online state) and my own standing. */
+    /** Who may be put in a group made by $owner: staff for staff, the owner's own chat list for a customer-side owner. */
+    private function eligible(User $owner, array $ids)
+    {
+        $ids = collect($ids)->map(fn ($i) => (int) $i)->unique()->reject(fn ($i) => $i === (int) $owner->id)->values()->all();
+        if (ChatCore::isCustomerSide($owner)) {
+            $allowed = ChatCore::customerSidePeerIds($owner);
+
+            return User::whereIn('id', array_values(array_intersect($ids, $allowed)))->get(['id', 'name']);
+        }
+
+        return User::whereIn('id', $ids)->whereIn('user_role', ChatCore::STAFF_ROLES)->get(['id', 'name']);
+    }
+
     private function present(ChatGroup $g, int $viewerId): array
     {
         $members = ChatGroupMember::where('group_id', $g->id)->whereNull('left_at')->get();
-        $users = User::withTrashed()->whereIn('id', $members->pluck('user_id'))->get(['id', 'name', 'profile_pic', 'employee_type', 'employee_team'])->keyBy('id');
+        $users = User::withTrashed()->whereIn('id', $members->pluck('user_id'))->get(['id', 'name', 'profile_pic', 'employee_type', 'employee_team', 'user_role'])->keyBy('id');
         $presence = DB::table('chat_presence')->whereIn('user_id', $members->pluck('user_id'))->pluck('last_seen_at', 'user_id');
         $mine = $members->firstWhere('user_id', $viewerId);
         $setting = ChatPeerSetting::where('user_id', $viewerId)->where('peer_type', 'group')->where('peer_id', $g->id)->first();
@@ -333,6 +349,8 @@ class ChatGroupController extends Controller
             // Colours of EVERY past and present member, so old messages from someone who has since left keep their colour.
             'member_colors' => ChatGroupMember::where('group_id', $g->id)->pluck('color', 'user_id')->map(fn ($c) => (int) $c)->all(),
             'my_role' => $mine?->role,
+            // someone from outside the team (a customer or their team member) is in it: internal tools stay out of it
+            'external' => $members->contains(fn ($m) => in_array((int) ($users->get($m->user_id)?->user_role ?? 0), [4, 5], true)),
             'muted' => $setting ? $setting->isMuted() : false,
             'pinned' => (bool) ($setting && $setting->pinned_at),
             'members' => $members->map(function ($m) use ($users, $presence) {

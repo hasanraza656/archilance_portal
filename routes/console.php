@@ -52,8 +52,30 @@ Schedule::call(function () {
     Artisan::call('chat:email-digest');
 })->everyFiveMinutes();
 
+// Job chat and task comment emails: one digest of what stayed unread, instead of an email per message.
+Schedule::call(function () {
+    Artisan::call('thread:email-digest');
+})->everyFiveMinutes();
+
 // Switch off the accounts of people whose offboarding day has arrived (soft delete; payroll already follows their
 // last working day). Safe to run daily: it does nothing when nobody is due.
 Schedule::call(function () {
     Artisan::call('offboarding:process');
 })->dailyAt('00:10');
+
+// "Your interview starts soon" reminders for the hiring board. Does nothing until the hiring_interviews database
+// update has been applied. The Hiring screen also runs it (at most once a minute) while HR is working.
+Schedule::call(function () {
+    Artisan::call('hiring:interview-reminders');
+})->everyFiveMinutes();
+
+// One email with the problems the desktop tracker noticed on staff computers today. Sends nothing on a quiet day.
+// Staff computers upload from 9pm their time; this runs late enough to catch them.
+Schedule::call(function () {
+    Artisan::call('tracker:error-digest');
+})->dailyAt('23:45');
+
+// Connected Google / Outlook calendars: due dates, leave and any interviews planned before someone connected.
+Schedule::call(function () {
+    Artisan::call('calendar:sync');
+})->everyThirtyMinutes();

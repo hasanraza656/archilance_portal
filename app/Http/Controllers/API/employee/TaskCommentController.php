@@ -36,6 +36,7 @@ class TaskCommentController extends Controller
             'commentAttachments',
             'replies',
             'replies.sender',
+            'replies.commentAttachments',
             'pinnedInternalComments',
             'pinnedCustomerComments',
             'readStatuses' => fn($q) => $q->where('receiver_id', $userId),
@@ -73,6 +74,7 @@ class TaskCommentController extends Controller
             'commentAttachments',
             'replies',
             'replies.sender',
+            'replies.commentAttachments',
             'readStatuses' => fn($q) => $q->where('receiver_id', $userId),
         ])
         ->where('allowed_customer', 1)
@@ -134,6 +136,9 @@ class TaskCommentController extends Controller
         }
     }
 
+    // The notifications (in-app, @mention emails, pushes) are sent AFTER the reply, so sending never waits on mail or Firebase.
+    dispatch(function () use ($request, $taggedUsers, $comment) {
+        try {
     $notifyMessage = $request->comment_message ?? "Sent an attachment";
     $senderName    = Auth::user()->name;
 
@@ -193,6 +198,11 @@ class TaskCommentController extends Controller
             );
         }
     }
+
+        } catch (\Throwable $e) {
+            \Log::warning('Comment notifications failed: ' . $e->getMessage());
+        }
+    })->afterResponse();
 
     return response()->json(['message' => 'Comment added.', 'comment' => $comment]);
 }

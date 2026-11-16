@@ -24,13 +24,13 @@ class ProjectChatController extends Controller
             'attachments.*'=> 'nullable|file|max:10240', // 10MB
         ]);
 
-        $chat = ProjectChat::create([
+        $chat = ProjectChat::create(array_merge([
             'project_id' => $request->project_id,
             'sender_id'  => Auth::id(),
             'is_admin'   => true, // Admin message
             'message'    => $request->message,
             'allowed_customer' => $request->allowed_customer ?? 0
-        ]);
+        ], \Schema::hasColumn('project_chats', 'reply_to') ? ['reply_to' => (int) ($request->reply_to ?? 0)] : []));
 
       // Handle attachments
         $attachments = [];
@@ -54,108 +54,13 @@ class ProjectChatController extends Controller
                     'file_size' => $file->getSize(),
                     'file_name' => $file->getClientOriginalName(),
                 ]);
-
-                // ✅ Direct OneDrive download URL (temporary, secure)
-                $attachments[] = app(OneDriveService::class)->getDirectFileUrl($path);
             }
         }
 
 
 
-        //send email 
-
-        $project = Project::find($request->project_id);
-
-        $project_assignees = ProjectAssignee::where('project_id',$request->project_id)->get();
-
-        $admins = User::where('user_role',2)->get();
-
-        foreach($project_assignees as $assignee){
-
-            if($assignee->employee_id != Auth::user()->id){
-                
-                $receiver = User::find($assignee->employee_id);
-
-                // Respect the recipient's project-chat email preference
-                // (also skips a missing/deleted user, avoiding a null deref).
-                if (!userWantsEmail($receiver, 'project_message')) {
-                    continue;
-                }
-           
-                $receiver_email = $receiver->email;
-                $receiver_name = $receiver->name;
-                $sender_name = Auth::user()->name;
-                $message_text = $request->message;
-                $project_title = $project->project_name;
-                $project_id = $project->id;
-
-                \Mail::send(
-                    'mails.new-project-message',
-                    compact(['message_text', 'project_title', 'project_id']),
-                    function ($message) use ($receiver_email, $receiver_name, $sender_name, $attachments) {
-                        $message
-                            ->from("info@archilance.net", $sender_name)
-                            ->to($receiver_email)
-                            ->subject($sender_name . ' messaged you - Archilance LLC');
-
-                        // Attach uploaded files
-                        foreach ($attachments as $filePath) {
-                            if (file_exists($filePath)) {
-                                $message->attach($filePath);
-                            }
-                        }
-                    }
-                );
-
-            }
-
-        }
-
-
-        foreach($admins as $assignee){
-
-            if($assignee->id != Auth::user()->id){
-
-                $receiver = User::find($assignee->id);
-
-                // Respect the recipient's project-chat email preference
-                // (also skips a missing/deleted user, avoiding a null deref).
-                if (!userWantsEmail($receiver, 'project_message')) {
-                    continue;
-                }
-           
-                $receiver_email = $receiver->email;
-                $receiver_name = $receiver->name;
-                $sender_name = Auth::user()->name;
-                $message_text = $request->message;
-                $project_title = $project->project_name;
-                $project_id = $project->id;
-
-                \Mail::send(
-                    'mails.new-project-message',
-                    compact(['message_text', 'project_title', 'project_id']),
-                    function ($message) use ($receiver_email, $receiver_name, $sender_name, $attachments) {
-                        $message
-                            ->from("info@archilance.net", $sender_name)
-                            ->to($receiver_email)
-                            ->subject($sender_name . ' messaged you - Archilance LLC');
-
-                        // Attach uploaded files
-                        foreach ($attachments as $filePath) {
-                            if (file_exists($filePath)) {
-                                $message->attach($filePath);
-                            }
-                        }
-                    }
-                );
-
-            }
-
-        }
-
-
-
-        //ending send email
+        // No email per message: people who leave job chat messages unread get one digest (App\Services\ThreadDigest, every 5 minutes).
+        // That keeps sending fast: nothing here waits on a mail server.
 
 
         return response()->json([

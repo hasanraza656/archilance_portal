@@ -20,9 +20,9 @@ use Illuminate\Support\Facades\DB;
  * (parent_task_id IS NULL); the managers of that root — task_assignees rows with
  * is_manager = 1 — each get the session's net seconds credited to them.
  *
- * Rollout fallback: work on a project that has NO manager set yet is credited to
- * the employee's reporting manager (users.manager_id), so ratings don't vanish
- * while the team is still filling project managers in. Once a project has a
+ * Fallback (executives only): work on a project that has NO manager set yet is credited to
+ * the employee's reporting manager (users.manager_id) ONLY when that manager is an Executive.
+ * For everyone else ratings follow the work actually done together, not the team line. Once a project has a
  * manager, the reporting line no longer matters for it.
  *
  * Hours are NET (idle removed) and a session belongs to the day it started —
@@ -95,7 +95,13 @@ class ProjectManagerHours
 
         $rootOf = $this->resolveRoots($sessions->pluck('task_id')->unique()->filter()->values()->all());
         $managersByRoot = $this->managersByRoot();
-        $reportingManager = User::where('user_role', 3)->whereNotNull('manager_id')->pluck('manager_id', 'id');
+        // Reporting-line fallback is for EXECUTIVES only: a team member is credited to their reporting manager on a
+        // manager-less project only when that manager is an Executive. Anyone else is rated/rates strictly by work
+        // actually done together (the manager of the project they tracked time on), never just for sitting on the same team.
+        $executiveIds = $fallback ? User::where('employee_type', 'Executive')->pluck('id')->map(fn ($i) => (int) $i)->flip() : collect();
+        $reportingManager = $fallback
+            ? User::where('user_role', 3)->whereNotNull('manager_id')->pluck('manager_id', 'id')->filter(fn ($m) => $executiveIds->has((int) $m))
+            : collect();
 
         $out = [];
 

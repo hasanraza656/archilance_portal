@@ -99,7 +99,7 @@ Route::get('/auth/onedrive/callback', [OneDriveAuthController::class, 'callback'
 
 
 
-Route::middleware('auth:sanctum')->group(function () {
+Route::middleware(['auth:sanctum', 'associateHr'])->group(function () {
     Route::get('/me', [AuthController::class, 'me']);
     Route::post('/logout', [AuthController::class, 'logout']);
 
@@ -349,6 +349,8 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/my-internees', [App\Http\Controllers\API\admin\InterneeGradingAdminController::class, 'internees']);
         // IT team feedback — admin is the only role that can read the answers.
         Route::get('/it-feedback', [App\Http\Controllers\API\ItFeedbackController::class, 'adminIndex']);
+        Route::get('/hr-feedback', [App\Http\Controllers\API\HrFeedbackController::class, 'adminIndex']);
+        Route::get('/tracker-errors', [App\Http\Controllers\API\TrackerErrorReportController::class, 'adminIndex']);
 
         Route::get('/internee-grading/summary', [App\Http\Controllers\API\admin\InterneeGradingAdminController::class, 'summary']);
         Route::get('/internee-rating', [App\Http\Controllers\API\admin\InterneeGradingAdminController::class, 'index']);
@@ -807,6 +809,16 @@ Route::prefix('announcements')->middleware('auth:sanctum')->group(function () {
     Route::post('/{key}/seen', [App\Http\Controllers\API\AnnouncementController::class, 'markSeen']);
 });
 
+Route::prefix('hr-feedback')->middleware('auth:sanctum')->group(function () {
+    Route::get('status', [App\Http\Controllers\API\HrFeedbackController::class, 'status']);
+    Route::post('skip', [App\Http\Controllers\API\HrFeedbackController::class, 'skip']);
+    Route::post('submit', [App\Http\Controllers\API\HrFeedbackController::class, 'submit']);
+    Route::get('results', [App\Http\Controllers\API\HrFeedbackController::class, 'teamResults']);
+});
+
+// Desktop tracker -> daily problem report (emailed to support once a night by tracker:error-digest).
+Route::post('tracker-error-report', [App\Http\Controllers\API\TrackerErrorReportController::class, 'store'])->middleware('auth:sanctum');
+
 Route::prefix('it-feedback')->middleware('auth:sanctum')->group(function () {
     Route::get('status', [App\Http\Controllers\API\ItFeedbackController::class, 'status']);
     Route::post('skip', [App\Http\Controllers\API\ItFeedbackController::class, 'skip']);
@@ -864,6 +876,154 @@ Route::prefix('chat/v2')->middleware('auth:sanctum')->group(function () {
     Route::delete('uploads/{id}', [$f, 'cancel']);
 });
 
+// Video calls & meetings (staff only). Everything answers "not available" until CALLS_ENABLED and the video_calls
+// database update are in place. The signal-token route is also used by the time tracker (kind=tracker).
+Route::prefix('calls')->middleware('auth:sanctum')->group(function () {
+    $c = App\Http\Controllers\API\CallController::class;
+
+    Route::get('status', [$c, 'status']);
+    Route::get('signal-token', [$c, 'signalToken']);
+    Route::get('active', [$c, 'active']);
+    Route::get('history', [$c, 'history']);
+    Route::post('/', [$c, 'store']);
+    Route::get('{code}', [$c, 'show'])->where('code', '[a-z0-9-]{6,24}');
+    Route::post('{code}/join', [$c, 'join'])->where('code', '[a-z0-9-]{6,24}');
+    Route::post('{code}/decline', [$c, 'decline'])->where('code', '[a-z0-9-]{6,24}');
+    Route::post('{code}/leave', [$c, 'leave'])->where('code', '[a-z0-9-]{6,24}');
+    Route::post('{code}/invite', [$c, 'invite'])->where('code', '[a-z0-9-]{6,24}');
+    Route::post('{code}/end', [$c, 'end'])->where('code', '[a-z0-9-]{6,24}');
+    Route::post('{code}/control', [$c, 'control'])->where('code', '[a-z0-9-]{6,24}');
+    Route::post('{code}/recording/stop', [$c, 'stopRecording'])->where('code', '[a-z0-9-]{6,24}');
+    Route::delete('{code}', [$c, 'deleteMeeting'])->where('code', '[a-z0-9-]{6,24}');
+    Route::delete('{code}/recording', [$c, 'deleteRecording'])->where('code', '[a-z0-9-]{6,24}');
+    Route::get('{code}/recording', [$c, 'recording'])->where('code', '[a-z0-9-]{6,24}');
+});
+
+// Hiring board (admins, executives and the HR team - checked inside the controller). Answers 503 until the
+// hiring_core database update has been applied.
+Route::prefix('hiring')->middleware('auth:sanctum')->group(function () {
+    $c = App\Http\Controllers\API\HiringController::class;
+
+    Route::get('bootstrap', [$c, 'bootstrap']);
+    Route::get('board', [$c, 'board']);
+    Route::put('settings', [$c, 'saveSettings']);
+
+    Route::post('candidates', [$c, 'store']);
+    Route::get('candidates/{id}', [$c, 'show'])->whereNumber('id');
+    Route::put('candidates/{id}', [$c, 'update'])->whereNumber('id');
+    Route::delete('candidates/{id}', [$c, 'destroy'])->whereNumber('id');
+    Route::post('candidates/{id}/move', [$c, 'move'])->whereNumber('id');
+    Route::post('candidates/{id}/archive', [$c, 'archive'])->whereNumber('id');
+    Route::post('candidates/{id}/restore', [$c, 'restore'])->whereNumber('id');
+    Route::post('candidates/{id}/notes', [$c, 'addNote'])->whereNumber('id');
+    Route::delete('candidates/{id}/notes/{noteId}', [$c, 'deleteNote'])->whereNumber(['id', 'noteId']);
+    Route::post('candidates/{id}/files', [$c, 'uploadFile'])->whereNumber('id');
+    Route::get('candidates/{id}/files/{fileId}', [$c, 'downloadFile'])->whereNumber(['id', 'fileId']);
+    Route::delete('candidates/{id}/files/{fileId}', [$c, 'deleteFile'])->whereNumber(['id', 'fileId']);
+
+    // Interviews: plan, change, cancel, finish (HR / admins / executives; the interviewer may open and finish theirs).
+    $iv = App\Http\Controllers\API\HiringInterviewController::class;
+    Route::get('interviews', [$iv, 'index']);
+    Route::get('my-interviews', [$iv, 'mine']);
+    Route::get('interviews/{id}', [$iv, 'show'])->whereNumber('id');
+    Route::put('interviews/{id}', [$iv, 'update'])->whereNumber('id');
+    Route::post('interviews/{id}/cancel', [$iv, 'cancel'])->whereNumber('id');
+    Route::post('interviews/{id}/no-show', [$iv, 'noShow'])->whereNumber('id');
+    Route::post('interviews/{id}/complete', [$iv, 'complete'])->whereNumber('id');
+    Route::post('candidates/{id}/interviews', [$iv, 'store'])->whereNumber('id');
+
+    // The interview room, for the signed-in team: enter directly, and HR watches the recording.
+    $rm = App\Http\Controllers\API\HiringRoomController::class;
+    Route::post('interviews/{id}/join', [$rm, 'staffJoin'])->whereNumber('id');
+    Route::get('interviews/{id}/recording', [$rm, 'recording'])->whereNumber('id');
+
+    // One-click "add to the team" for a hired candidate (creates the account, emails the login + guide).
+    $ob = App\Http\Controllers\API\HiringOnboardController::class;
+    Route::get('onboarding/options', [$ob, 'options']);
+    Route::post('candidates/{id}/onboard', [$ob, 'onboard'])->whereNumber('id');
+
+    Route::post('categories', [$c, 'saveCategory']);
+    Route::put('categories/{id}', [$c, 'saveCategory'])->whereNumber('id');
+    Route::get('questions', [$c, 'questions']);
+    Route::post('questions', [$c, 'saveQuestion']);
+    Route::put('questions/{id}', [$c, 'saveQuestion'])->whereNumber('id');
+    Route::delete('questions/{id}', [$c, 'deleteQuestion'])->whereNumber('id');
+    Route::get('criteria', [$c, 'criteria']);
+    Route::post('criteria', [$c, 'saveCriterion']);
+    Route::put('criteria/{id}', [$c, 'saveCriterion'])->whereNumber('id');
+});
+
+// Calendar sync (Google / Outlook): every signed-in person connects their own calendar and chooses what is added.
+Route::prefix('calendar')->middleware('auth:sanctum')->group(function () {
+    $c = App\Http\Controllers\API\CalendarController::class;
+    Route::get('status', [$c, 'status']);
+    Route::post('{provider}/connect', [$c, 'connect'])->where('provider', 'google|outlook');
+    Route::put('connections/{id}', [$c, 'update'])->whereNumber('id');
+    Route::post('connections/{id}/sync', [$c, 'sync'])->whereNumber('id');
+    Route::delete('connections/{id}', [$c, 'destroy'])->whereNumber('id');
+});
+// Google / Microsoft send the person back here after they agree (no login header possible; the signed state proves who).
+Route::get('calendar/callback/{provider}', [App\Http\Controllers\API\CalendarController::class, 'callback'])->where('provider', 'google|outlook')->middleware('throttle:30,1');
+
+// The interview room for people WITHOUT a login: the candidate and an interviewer from outside, each with a private
+// link. Joining and uploading answer only to the secret in the link (and, for outsiders, the emailed access code).
+Route::prefix('hiring/join')->group(function () {
+    $rm = App\Http\Controllers\API\HiringRoomController::class;
+    Route::middleware('throttle:90,1')->group(function () use ($rm) {
+        Route::get('{token}', [$rm, 'info'])->where('token', '[A-Za-z0-9]{20,48}');
+        Route::post('{token}', [$rm, 'join'])->where('token', '[A-Za-z0-9]{20,48}');
+        Route::post('{token}/files/start', [$rm, 'uploadStart'])->where('token', '[A-Za-z0-9]{20,48}');
+    });
+    // a big file is many parts; each part is one request
+    Route::put('{token}/files/chunk', [$rm, 'uploadChunk'])->where('token', '[A-Za-z0-9]{20,48}')->middleware('throttle:900,1');
+});
+
+// Inside the room: the interviewer's marking panel. Authorised by the signed pass the room hands out when joining.
+Route::prefix('hiring/room/{id}')->middleware('throttle:300,1')->whereNumber('id')->group(function () {
+    $rm = App\Http\Controllers\API\HiringRoomController::class;
+    Route::get('panel', [$rm, 'panel']);
+    Route::put('grades', [$rm, 'grade']);
+    Route::put('questions', [$rm, 'markQuestion']);
+    Route::put('summary', [$rm, 'draft']);
+    Route::post('end', [$rm, 'end']);
+});
+
+// The preview picture of a recording: a signed, expiring link (an <img> cannot send a login header).
+Route::get('calls/{code}/thumb', [App\Http\Controllers\API\CallController::class, 'thumb'])
+    ->name('calls.thumb')->middleware('signed:relative')->where('code', '[a-z0-9-]{6,24}');
+
+// Call server -> portal (no user login; each checks its own secret / signature).
+Route::post('livekit/webhook', [App\Http\Controllers\API\CallInternalController::class, 'webhook']);
+Route::middleware('throttle:60,1')->prefix('internal/calls/recording')->group(function () {
+    Route::post('upload-session', [App\Http\Controllers\API\CallInternalController::class, 'uploadSession']);
+    Route::post('complete', [App\Http\Controllers\API\CallInternalController::class, 'complete']);
+    Route::get('needs-thumb', [App\Http\Controllers\API\CallInternalController::class, 'needsThumb']);
+    Route::post('thumb', [App\Http\Controllers\API\CallInternalController::class, 'saveThumb']);
+    Route::post('failed', [App\Http\Controllers\API\CallInternalController::class, 'recordingFailed']);
+});
+
+// ArchX live classes -> OneDrive gateway (shared secret; recordings of classes only, never meetings).
+Route::middleware('throttle:60,1')->prefix('internal/classes')->group(function () {
+    Route::post('upload-session', [App\Http\Controllers\API\ClassStorageController::class, 'uploadSession']);
+    Route::post('url', [App\Http\Controllers\API\ClassStorageController::class, 'url']);
+    Route::post('delete', [App\Http\Controllers\API\ClassStorageController::class, 'delete']);
+});
+
+// Job (project) chat and task comments: reactions + file links for the web portal (additive; the old endpoints are untouched).
+Route::prefix('thread')->middleware('auth:sanctum')->group(function () {
+    Route::get('extras', [App\Http\Controllers\API\ThreadController::class, 'extras']);
+    Route::post('reaction', [App\Http\Controllers\API\ThreadController::class, 'react']);
+    Route::get('unread', [App\Http\Controllers\API\ThreadController::class, 'unread']);
+    Route::post('read', [App\Http\Controllers\API\ThreadController::class, 'markRead']);
+    Route::get('people', [App\Http\Controllers\API\ThreadController::class, 'people']);
+    Route::post('attach', [App\Http\Controllers\API\ThreadController::class, 'attach']);
+    Route::post('mention', [App\Http\Controllers\API\ThreadController::class, 'mention']);
+    Route::get('tasks', [App\Http\Controllers\API\ThreadController::class, 'tasks']);
+    Route::get('task/{id}', [App\Http\Controllers\API\ThreadController::class, 'task'])->whereNumber('id');
+});
+Route::get('thread/files/{kind}/{att}', [App\Http\Controllers\API\ThreadController::class, 'file'])
+    ->name('thread.file')->whereNumber('att')->middleware('signed:relative');
+
 // Signed, expiring links (made by ChatCore::fileUrl / the group list) - <img> and the PDF viewer cannot send a login header.
 Route::get('chat/v2/files/{attachment}', [App\Http\Controllers\API\ChatFileController::class, 'file'])
     ->name('chat.v2.file')->middleware('signed:relative');
@@ -878,4 +1038,8 @@ Route::get('chat/v2/groups/{group}/avatar', [App\Http\Controllers\API\ChatGroupC
 Route::get('/test-data', [ProjectController::class, 'testData']);
 
 Route::get('/tracker-version', [App\Http\Controllers\API\DashboardController::class, 'trackerVersion']);
+
+// Read-only staff roster for archilance.net (hides people from the public site when their account is deleted here).
+// Closed (404) until SITE_SYNC_KEY is set in .env; needs the same key in the X-Site-Sync-Key header. See SiteSyncController.
+Route::get('/site-sync/roster', [App\Http\Controllers\API\SiteSyncController::class, 'roster'])->middleware('throttle:30,1');
 

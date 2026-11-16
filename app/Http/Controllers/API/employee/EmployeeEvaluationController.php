@@ -329,6 +329,18 @@ class EmployeeEvaluationController extends Controller
             $payload['data'] = array_map(fn ($row) => $this->redactScores($row), $payload['data']);
         }
 
+        // An employee never learns WHO rated them: on rows about the signed-in user (given by someone else)
+        // the manager is removed here, so it is not even in the network response. Admins/executives are unaffected.
+        if (!$this->isElevated($user)) {
+            $payload['data'] = array_map(function ($row) use ($user) {
+                if ((int) ($row['employee_id'] ?? 0) === (int) $user->id && (int) ($row['manager_id'] ?? 0) !== (int) $user->id) {
+                    unset($row['manager'], $row['manager_id']);
+                }
+
+                return $row;
+            }, $payload['data']);
+        }
+
         return response()->json($payload);
     }
 

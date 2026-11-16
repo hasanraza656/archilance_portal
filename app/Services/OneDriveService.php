@@ -147,6 +147,27 @@ class OneDriveService
         return $response->body();
     }
 
+    /**
+     * Starts a large-file upload and returns the one-time upload address. That address needs no login, so the
+     * call server can send a recording straight to OneDrive without ever holding the OneDrive credentials.
+     */
+    public function createUploadSession(string $path): string
+    {
+        $encoded = implode('/', array_map('rawurlencode', explode('/', trim($path, '/'))));
+        $response = Http::withToken($this->accessToken)
+            ->timeout(30)
+            ->post("https://graph.microsoft.com/v1.0/me/drive/root:/{$encoded}:/createUploadSession", [
+                'item' => ['@microsoft.graph.conflictBehavior' => 'rename'],
+            ]);
+
+        $url = $response->json('uploadUrl');
+        if (!$url) {
+            throw new Exception('OneDrive refused the upload session: ' . mb_substr((string) $response->body(), 0, 300));
+        }
+
+        return $url;
+    }
+
     public function delete(string $path)
     {
         try {

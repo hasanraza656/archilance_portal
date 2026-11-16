@@ -344,8 +344,7 @@ class HomeStatsController extends Controller
             return [];
         }
 
-        return EmployeeEvaluation::with('manager:id,name')
-            ->where('employee_id', $user->id)
+        return EmployeeEvaluation::where('employee_id', $user->id)
             ->orderByDesc('week_start')
             ->orderByDesc('id')
             ->limit(40)
@@ -356,7 +355,7 @@ class HomeStatsController extends Controller
                 'week_start' => $week,
                 'week_end' => $rows->first()->week_end,
                 'overall_percent' => round($rows->avg('overall_percent'), 1),
-                'manager_name' => $rows->map(fn ($e) => $e->manager->name ?? null)->filter()->unique()->implode(', ') ?: null,
+                'manager_name' => null, // employees are not told who rated them
             ])
             ->values()
             ->all();
