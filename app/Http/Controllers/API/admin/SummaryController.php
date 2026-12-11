@@ -501,6 +501,7 @@ class SummaryController extends Controller
     private function leaveCounts(Carbon $from, Carbon $to): array
     {
         $counts = LeaveRequest::whereBetween('created_at', [$from, $to])
+            ->whereNotIn('user_id', \App\Services\LeavePrivacy::hiddenFromViewer())
             ->select('status', DB::raw('COUNT(*) as cnt'))
             ->groupBy('status')
             ->pluck('cnt', 'status');
@@ -705,6 +706,7 @@ class SummaryController extends Controller
         $today = Carbon::today()->toDateString();
 
         $upcoming = LeaveRequest::with('user:id,name')
+            ->whereNotIn('user_id', \App\Services\LeavePrivacy::hiddenFromViewer())
             ->where('status', 'Approved')
             ->where('start_date', '>=', $today)
             ->orderBy('start_date')
@@ -712,12 +714,13 @@ class SummaryController extends Controller
             ->get(['id', 'user_id', 'start_date', 'end_date']);
 
         $onLeaveNow = LeaveRequest::with('user:id,name')
+            ->whereNotIn('user_id', \App\Services\LeavePrivacy::hiddenFromViewer())
             ->where('status', 'Approved')
             ->where('start_date', '<=', $today)
             ->where('end_date', '>=', $today)
             ->get(['id', 'user_id', 'start_date', 'end_date']);
 
-        $pendingCount = LeaveRequest::where('status', 'Pending')->count();
+        $pendingCount = LeaveRequest::where('status', 'Pending')->whereNotIn('user_id', \App\Services\LeavePrivacy::hiddenFromViewer())->count();
 
         return [
             'upcoming' => $upcoming->map(fn ($l) => [

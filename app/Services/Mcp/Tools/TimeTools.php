@@ -22,7 +22,7 @@ final class TimeTools
     /** @return Tool[] */
     public static function all(): array
     {
-        return [self::workDiary(), self::summaryReport(), self::averageHours(), self::addManualTime()];
+        return [self::workDiary(), self::summaryReport(), self::averageHours(), self::addManualTime(), self::suspectSessions(), self::editSessionTimes()];
     }
 
     private static function workDiary(): Tool
@@ -241,6 +241,112 @@ final class TimeTools
                 return 'Add ' . Present::hm($mins * 60) . ' of MANUAL time for ' . ($emp->name ?? "user #{$a['employee_id']}") . ' on task "' . ($task->task_title ?? "#{$a['task_id']}") . "\" from {$a['start_date']} {$a['start_time']} to {$a['end_date']} {$a['end_time']}. This counts toward their worked hours and payroll.";
             }
         );
+    }
+
+    private static function suspectSessions(): Tool
+    {
+        return new Tool(
+            'find_suspect_sessions',
+            'Find work sessions with a wrong start time',
+            'Lists tracker sessions whose record reached the server hours after the start time they claim (the tracker held the "start" while offline or crashing, so the whole gap counts as worked). Shows for each: employee, claimed start/end, when the server really heard, how late, screenshots and activity rows (none = nothing proves the time), and a suggested corrected start. Also lists sessions the automatic late-start guard already corrected. Use edit_session_times to fix one.',
+            [
+                'employee_id' => S::int('Only this employee.', 1),
+                'days' => S::int('Look back this many days (default 120).', 1, 400),
+                'min_lag_minutes' => S::int('Only sessions that were at least this late (default 120).', 30, 2000),
+                'limit' => S::limit(50, 200),
+            ],
+            [],
+            Tool::READ,
+            function (array $a, ToolContext $c) {
+                $r = $c->api->must($c->api->get('admin/work-session-review', array_filter([
+                    'employee_id' => $a['employee_id'] ?? null,
+                    'days' => $a['days'] ?? null,
+                    'min_lag_minutes' => $a['min_lag_minutes'] ?? null,
+                    'limit' => $a['limit'] ?? 50,
+                ], fn ($v) => $v !== null)));
+
+                return Present::clean([
+                    'suspect_sessions' => $r['suspects'] ?? [],
+                    'auto_corrected_waiting_for_review' => $r['auto_corrected'] ?? [],
+                    '_note' => 'Times are Pakistan time. "suggested_start" is the moment the server heard about the session; confirm with the person if unsure.',
+                ]);
+            }
+        );
+    }
+
+    private static function editSessionTimes(): Tool
+    {
+        return new Tool(
+            'edit_session_times',
+            'Change the start and/or end time of a work session',
+            'Correct a tracker session\'s start and/or end time (for example a session that wrongly shows 14 hours). Old and new times, the reason and who did it are kept in the session\'s history. Refuses end-before-start, sessions over 24 hours, future times, and overlaps with the employee\'s other sessions unless allow_overlap=true. Needs confirm=true.',
+            [
+                'session_id' => S::int('Work session id (from work_diary with include_sessions, or find_suspect_sessions).', 1),
+                'start_date' => S::date('New start date (give together with start_time).'),
+                'start_time' => S::str('New start time HH:MM (24-hour, Pakistan time).', 8),
+                'end_date' => S::date('New end date (give together with end_time).'),
+                'end_time' => S::str('New end time HH:MM (24-hour, Pakistan time).', 8),
+                'reason' => S::str('Why (shown in the session history).', 500),
+                'allow_overlap' => S::bool('Allow overlapping another session of the same employee.'),
+            ],
+            ['session_id', 'reason'],
+            Tool::DANGER,
+            function (array $a, ToolContext $c) {
+                self::checkEdit($a);
+                $r = $c->api->must($c->api->put('admin/work-session/' . (int) $a['session_id'] . '/times', array_filter([
+                    'start_date' => $a['start_date'] ?? null,
+                    'start_time' => $a['start_time'] ?? null,
+                    'end_date' => $a['end_date'] ?? null,
+                    'end_time' => $a['end_time'] ?? null,
+                    'reason' => $a['reason'],
+                    'force' => !empty($a['allow_overlap']) ? true : null,
+                    'source' => 'mcp',
+                ], fn ($v) => $v !== null)));
+                $s = $r['work_session'] ?? [];
+
+                return Present::clean([
+                    'updated' => true,
+                    'session_id' => (int) $a['session_id'],
+                    'start' => trim(($s['start_date'] ?? '') . ' ' . ($s['start_time'] ?? '')),
+                    'end' => !empty($s['end_time']) ? trim(($s['end_date'] ?? '') . ' ' . $s['end_time']) : 'running',
+                ]);
+            },
+            function (array $a, ToolContext $c) {
+                self::checkEdit($a);
+                $s = \App\Models\WorkSession::find($a['session_id']);
+                if (!$s) {
+                    throw new ToolError('Session not found.');
+                }
+                $emp = User::withTrashed()->find($s->user_id);
+                $from = $s->start_date . ' ' . $s->start_time . ' to ' . ($s->end_time ? ($s->end_date ?: $s->start_date) . ' ' . $s->end_time : 'still running');
+                $changes = [];
+                if (!empty($a['start_date'])) {
+                    $changes[] = "start becomes {$a['start_date']} {$a['start_time']}";
+                }
+                if (!empty($a['end_date'])) {
+                    $changes[] = "end becomes {$a['end_date']} {$a['end_time']}";
+                }
+
+                return 'Change session #' . $s->id . ' of ' . ($emp->name ?? "user #{$s->user_id}") . " (now {$from}): " . implode(' and ', $changes) . '. This changes their worked hours and payroll. Reason: ' . $a['reason'];
+            }
+        );
+    }
+
+    private static function checkEdit(array $a): void
+    {
+        $hasStart = !empty($a['start_date']) || !empty($a['start_time']);
+        $hasEnd = !empty($a['end_date']) || !empty($a['end_time']);
+        if (!$hasStart && !$hasEnd) {
+            throw new ToolError('Give a new start (start_date + start_time), a new end (end_date + end_time), or both.');
+        }
+        foreach ([['start_date', 'start_time'], ['end_date', 'end_time']] as [$d, $t]) {
+            if ((!empty($a[$d])) !== (!empty($a[$t]))) {
+                throw new ToolError("'{$d}' and '{$t}' must be given together.");
+            }
+            if (!empty($a[$t]) && !preg_match('/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/', $a[$t])) {
+                throw new ToolError("'{$t}' must be a 24-hour time like 09:30.");
+            }
+        }
     }
 
     private static function checkTimes(array $a): void

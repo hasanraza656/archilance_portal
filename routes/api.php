@@ -137,6 +137,11 @@ Route::middleware(['auth:sanctum', 'associateHr'])->group(function () {
     Route::put('/experience-letters/{id}', [\App\Http\Controllers\API\ExperienceLetterController::class, 'update'])->whereNumber('id');
     Route::delete('/experience-letters/{id}', [\App\Http\Controllers\API\ExperienceLetterController::class, 'destroy'])->whereNumber('id');
 
+    // My second email for notifications (see App\Services\SecondaryEmail)
+    Route::get('/secondary-email', [\App\Http\Controllers\API\SecondaryEmailController::class, 'show']);
+    Route::put('/secondary-email', [\App\Http\Controllers\API\SecondaryEmailController::class, 'update']);
+    Route::post('/secondary-email/skip', [\App\Http\Controllers\API\SecondaryEmailController::class, 'skip']);
+
     Route::post('/update-profile', [ProfileManagementController::class, 'updateProfile']);
     Route::post('/update-password', [ProfileManagementController::class, 'updatePassword']);
     Route::post('/update-profile-pic', [ProfileManagementController::class, 'updateProfilePic']);
@@ -147,9 +152,30 @@ Route::middleware(['auth:sanctum', 'associateHr'])->group(function () {
     Route::post('/update-fcm-token', [AuthController::class, 'updateFCMToken']);
 
 
+    // Archilens (Revit add-in): the signed-in person approves the add-in's sign-in and manages their connected apps.
+    Route::prefix('archilens')->middleware('throttle:60,1')->group(function () {
+        Route::get('device', [App\Http\Controllers\API\Archilens\DeviceController::class, 'lookup']);
+        Route::post('device/approve', [App\Http\Controllers\API\Archilens\DeviceController::class, 'approve']);
+        Route::post('device/deny', [App\Http\Controllers\API\Archilens\DeviceController::class, 'deny']);
+        Route::get('devices', [App\Http\Controllers\API\Archilens\DeviceController::class, 'devices']);
+        Route::delete('devices/{id}', [App\Http\Controllers\API\Archilens\DeviceController::class, 'revoke'])->whereNumber('id');
+    });
+
     Route::prefix('admin')->middleware('role:2')->group(function () {
 
-        Route::post('/pin-task-comment', [TaskCommentController::class, 'pinComment']);
+        // Archilens admin: usage, settings, per-employee family limits.
+        Route::prefix('archilens')->group(function () {
+            $c = App\Http\Controllers\API\Archilens\AdminController::class;
+            Route::get('overview', [$c, 'overview']);
+            Route::get('settings', [$c, 'settings']);
+            Route::put('settings', [$c, 'updateSettings']);
+            Route::get('users/{id}', [$c, 'show'])->whereNumber('id');
+            Route::put('limits/{userId}', [$c, 'setLimit'])->whereNumber('userId');
+            Route::post('users/{id}/sign-out-all', [$c, 'signOutAll'])->whereNumber('id');
+            Route::delete('devices/{id}', [$c, 'revokeDevice'])->whereNumber('id');
+        });
+
+        Route::post('/pin-task-comment',[TaskCommentController::class, 'pinComment']);
         Route::post('/unpin-task-comment', [TaskCommentController::class, 'unpinComment']);
 
         //Project with tasks and comments Module
@@ -178,6 +204,9 @@ Route::middleware(['auth:sanctum', 'associateHr'])->group(function () {
         //Ending user management
 
         //work session 
+        Route::get('/work-session-review', [WorkSessionController::class, 'review']);
+        Route::put('/work-session/{id}/times', [WorkSessionController::class, 'updateTimes'])->whereNumber('id');
+        Route::get('/work-session/{id}/edits', [WorkSessionController::class, 'timeHistory'])->whereNumber('id');
         Route::resource('/work-session', WorkSessionController::class);
         Route::post('/other-manual-time', [WorkSessionController::class, 'manualSession']);
         Route::get('/work-session/{id}/proof', [App\Http\Controllers\API\WorkSessionProofController::class, 'download'])->whereNumber('id');
@@ -250,6 +279,7 @@ Route::middleware(['auth:sanctum', 'associateHr'])->group(function () {
         Route::get('/salary', [App\Http\Controllers\API\admin\SalaryController::class, 'index']);
         Route::get('/salary/{userId}', [App\Http\Controllers\API\admin\SalaryController::class, 'show']);
         Route::post('/salary/{userId}', [App\Http\Controllers\API\admin\SalaryController::class, 'setSalary']);
+        Route::post('/salary/{userId}/details', [App\Http\Controllers\API\admin\SalaryController::class, 'updateDetails'])->whereNumber('userId');
 
         // Deleted people (soft-deleted accounts): list + restore. Admin only.
         Route::get('/trashed-users', [App\Http\Controllers\API\admin\TrashedUserController::class, 'index']);
@@ -279,6 +309,16 @@ Route::middleware(['auth:sanctum', 'associateHr'])->group(function () {
         Route::post('/payroll-payees', [App\Http\Controllers\API\admin\PayrollPayeeController::class, 'store']);
         Route::put('/payroll-payees/{id}', [App\Http\Controllers\API\admin\PayrollPayeeController::class, 'update'])->whereNumber('id');
         Route::delete('/payroll-payees/{id}', [App\Http\Controllers\API\admin\PayrollPayeeController::class, 'destroy'])->whereNumber('id');
+        // Payroll to-do notes: a checklist per payroll month (who completed what, undo, carry forward).
+        Route::get('/payroll-todos', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'index']);
+        Route::post('/payroll-todos', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'store']);
+        Route::post('/payroll-todos/reorder', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'reorder']);
+        Route::post('/payroll-todos/move', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'move']);
+        Route::post('/payroll-todos/copy', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'copy']);
+        Route::put('/payroll-todos/{id}', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'update'])->whereNumber('id');
+        Route::delete('/payroll-todos/{id}', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'destroy'])->whereNumber('id');
+        Route::post('/payroll-todos/{id}/toggle', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'toggle'])->whereNumber('id');
+        Route::post('/payroll-todos/{id}/restore', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'restore'])->whereNumber('id');
         Route::get('/payroll/{id}/local-payouts', [App\Http\Controllers\API\admin\PayrollPayoutController::class, 'show'])->whereNumber('id');
         Route::get('/payroll/{id}/hours-check', [App\Http\Controllers\API\admin\PayrollController::class, 'hoursCheck'])->whereNumber('id');
         Route::post('/payroll/{id}/local-payouts', [App\Http\Controllers\API\admin\PayrollPayoutController::class, 'send'])->whereNumber('id');
@@ -565,6 +605,7 @@ Route::middleware(['auth:sanctum', 'associateHr'])->group(function () {
             Route::get('/salary', [App\Http\Controllers\API\admin\SalaryController::class, 'index']);
             Route::get('/salary/{userId}', [App\Http\Controllers\API\admin\SalaryController::class, 'show']);
             Route::post('/salary/{userId}', [App\Http\Controllers\API\admin\SalaryController::class, 'setSalary']);
+            Route::post('/salary/{userId}/details', [App\Http\Controllers\API\admin\SalaryController::class, 'updateDetails'])->whereNumber('userId');
 
             Route::get('/payroll', [App\Http\Controllers\API\admin\PayrollController::class, 'index']);
             Route::get('/payroll-report', [App\Http\Controllers\API\admin\PayrollController::class, 'report']);
@@ -585,6 +626,16 @@ Route::middleware(['auth:sanctum', 'associateHr'])->group(function () {
             Route::post('/payroll-payees', [App\Http\Controllers\API\admin\PayrollPayeeController::class, 'store']);
             Route::put('/payroll-payees/{id}', [App\Http\Controllers\API\admin\PayrollPayeeController::class, 'update'])->whereNumber('id');
             Route::delete('/payroll-payees/{id}', [App\Http\Controllers\API\admin\PayrollPayeeController::class, 'destroy'])->whereNumber('id');
+            // Payroll to-do notes: a checklist per payroll month (who completed what, undo, carry forward).
+            Route::get('/payroll-todos', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'index']);
+            Route::post('/payroll-todos', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'store']);
+            Route::post('/payroll-todos/reorder', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'reorder']);
+            Route::post('/payroll-todos/move', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'move']);
+            Route::post('/payroll-todos/copy', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'copy']);
+            Route::put('/payroll-todos/{id}', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'update'])->whereNumber('id');
+            Route::delete('/payroll-todos/{id}', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'destroy'])->whereNumber('id');
+            Route::post('/payroll-todos/{id}/toggle', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'toggle'])->whereNumber('id');
+            Route::post('/payroll-todos/{id}/restore', [App\Http\Controllers\API\admin\PayrollTodoController::class, 'restore'])->whereNumber('id');
             Route::get('/payroll/{id}/local-payouts', [App\Http\Controllers\API\admin\PayrollPayoutController::class, 'show'])->whereNumber('id');
             Route::get('/payroll/{id}/hours-check', [App\Http\Controllers\API\admin\PayrollController::class, 'hoursCheck'])->whereNumber('id');
             Route::post('/payroll/{id}/local-payouts', [App\Http\Controllers\API\admin\PayrollPayoutController::class, 'send'])->whereNumber('id');
@@ -809,6 +860,16 @@ Route::prefix('announcements')->middleware('auth:sanctum')->group(function () {
     Route::post('/{key}/seen', [App\Http\Controllers\API\AnnouncementController::class, 'markSeen']);
 });
 
+// HR "people who need attention" (HR Team + admins; the controller enforces it).
+Route::prefix('hr-attention')->middleware('auth:sanctum')->group(function () {
+    Route::get('/', [App\Http\Controllers\API\HrAttentionController::class, 'index']);
+    Route::post('ai-overview', [App\Http\Controllers\API\HrAttentionController::class, 'aiOverview']);
+    Route::get('{id}', [App\Http\Controllers\API\HrAttentionController::class, 'show'])->whereNumber('id');
+    Route::post('{id}/followup', [App\Http\Controllers\API\HrAttentionController::class, 'followup'])->whereNumber('id');
+    Route::post('{id}/unsnooze', [App\Http\Controllers\API\HrAttentionController::class, 'unsnooze'])->whereNumber('id');
+    Route::post('{id}/ai', [App\Http\Controllers\API\HrAttentionController::class, 'ai'])->whereNumber('id');
+});
+
 Route::prefix('hr-feedback')->middleware('auth:sanctum')->group(function () {
     Route::get('status', [App\Http\Controllers\API\HrFeedbackController::class, 'status']);
     Route::post('skip', [App\Http\Controllers\API\HrFeedbackController::class, 'skip']);
@@ -850,6 +911,7 @@ Route::prefix('chat/v2')->middleware('auth:sanctum')->group(function () {
     Route::get('inbox', [$c, 'inbox']);
     Route::get('conversation', [$c, 'conversation']);
     Route::get('search', [$c, 'search']);
+    Route::get('task-chats', [\App\Http\Controllers\API\ChatTaskChatsController::class, 'mine']);
     Route::get('tags/search', [\App\Http\Controllers\API\ChatTagController::class, 'search']);
     Route::get('tags/{type}/{id}', [\App\Http\Controllers\API\ChatTagController::class, 'show'])->whereNumber('id');
     Route::get('messages/{id}/thread', [$c, 'thread']);
@@ -897,6 +959,23 @@ Route::prefix('calls')->middleware('auth:sanctum')->group(function () {
     Route::delete('{code}', [$c, 'deleteMeeting'])->where('code', '[a-z0-9-]{6,24}');
     Route::delete('{code}/recording', [$c, 'deleteRecording'])->where('code', '[a-z0-9-]{6,24}');
     Route::get('{code}/recording', [$c, 'recording'])->where('code', '[a-z0-9-]{6,24}');
+});
+
+// Meetings you create (instant or scheduled, with a link anybody can open). Team members and customers can both host.
+Route::prefix('meetings')->middleware('auth:sanctum')->group(function () {
+    $c = App\Http\Controllers\API\MeetingController::class;
+    Route::get('/', [$c, 'index']);
+    Route::post('/', [$c, 'store']);
+    Route::put('{code}', [$c, 'update'])->where('code', '[a-z0-9-]{6,24}');
+    Route::post('{code}/cancel', [$c, 'cancel'])->where('code', '[a-z0-9-]{6,24}');
+    Route::post('{code}/invite', [$c, 'invite'])->where('code', '[a-z0-9-]{6,24}');
+});
+
+// The public side of a meeting link: no login needed (a signed-in person is recognised if a token is sent).
+Route::prefix('meet')->group(function () {
+    $c = App\Http\Controllers\API\MeetController::class;
+    Route::get('{code}', [$c, 'info'])->where('code', '[a-z0-9-]{6,24}')->middleware('throttle:90,1');
+    Route::post('{code}/join', [$c, 'join'])->where('code', '[a-z0-9-]{6,24}')->middleware('throttle:30,1');
 });
 
 // Hiring board (admins, executives and the HR team - checked inside the controller). Answers 503 until the
@@ -995,6 +1074,7 @@ Route::get('calls/{code}/thumb', [App\Http\Controllers\API\CallController::class
 // Call server -> portal (no user login; each checks its own secret / signature).
 Route::post('livekit/webhook', [App\Http\Controllers\API\CallInternalController::class, 'webhook']);
 Route::middleware('throttle:60,1')->prefix('internal/calls/recording')->group(function () {
+    Route::post('plan', [App\Http\Controllers\API\CallInternalController::class, 'plan']);
     Route::post('upload-session', [App\Http\Controllers\API\CallInternalController::class, 'uploadSession']);
     Route::post('complete', [App\Http\Controllers\API\CallInternalController::class, 'complete']);
     Route::get('needs-thumb', [App\Http\Controllers\API\CallInternalController::class, 'needsThumb']);
@@ -1002,7 +1082,28 @@ Route::middleware('throttle:60,1')->prefix('internal/calls/recording')->group(fu
     Route::post('failed', [App\Http\Controllers\API\CallInternalController::class, 'recordingFailed']);
 });
 
-// ArchX live classes -> OneDrive gateway (shared secret; recordings of classes only, never meetings).
+// Archilens add-in (Revit). 404 until ARCHILENS_ENABLED=true. Own tokens (alat_...), not the portal login.
+Route::prefix('v1/archilens')->middleware('archilens.enabled')->group(function () {
+    $c = App\Http\Controllers\API\Archilens\AddinController::class;
+    Route::post('auth/device', [$c, 'device'])->middleware('throttle:20,1');
+    Route::post('auth/token', [$c, 'token'])->middleware('throttle:60,1');
+    Route::post('auth/refresh', [$c, 'refresh'])->middleware('throttle:30,1');
+    Route::get('client-config', [$c, 'clientConfig'])->middleware('throttle:60,1');
+    Route::middleware(['archilens.auth', 'throttle:120,1'])->group(function () use ($c) {
+        Route::post('auth/logout', [$c, 'logout']);
+        Route::get('me', [$c, 'me']);
+        Route::get('usage', [$c, 'usage']);
+        Route::post('runs', [$c, 'startRun']);
+        Route::post('runs/{run_id}/finish', [$c, 'finishRun']);
+    });
+});
+// AI gateway on the VPS -> portal (shared secret ARCHILENS_GATEWAY_SECRET).
+Route::middleware('throttle:600,1')->prefix('internal/archilens/gateway')->group(function () {
+    Route::post('authorize', [App\Http\Controllers\API\Archilens\GatewayController::class, 'authorizeCall']);
+    Route::post('usage', [App\Http\Controllers\API\Archilens\GatewayController::class, 'usage']);
+});
+
+// ArchX live classes -> OneDrive gateway(shared secret; recordings of classes only, never meetings).
 Route::middleware('throttle:60,1')->prefix('internal/classes')->group(function () {
     Route::post('upload-session', [App\Http\Controllers\API\ClassStorageController::class, 'uploadSession']);
     Route::post('url', [App\Http\Controllers\API\ClassStorageController::class, 'url']);
@@ -1043,3 +1144,13 @@ Route::get('/tracker-version', [App\Http\Controllers\API\DashboardController::cl
 // Closed (404) until SITE_SYNC_KEY is set in .env; needs the same key in the X-Site-Sync-Key header. See SiteSyncController.
 Route::get('/site-sync/roster', [App\Http\Controllers\API\SiteSyncController::class, 'roster'])->middleware('throttle:30,1');
 
+
+// Inbox Glance (Android widget for Upwork unread messages). The phone identifies itself with a private device key.
+// Everything answers 404 until UPWORK_WIDGET_ENABLED=true and the "upwork_widget" database update is applied.
+Route::prefix('upwork-widget')->middleware('throttle:120,1')->group(function () {
+    Route::post('connect', [App\Http\Controllers\API\UpworkWidgetController::class, 'connect'])->middleware('throttle:20,1');
+    Route::get('unread', [App\Http\Controllers\API\UpworkWidgetController::class, 'unread']);
+    Route::post('device', [App\Http\Controllers\API\UpworkWidgetController::class, 'update']);
+    Route::post('push-test', [App\Http\Controllers\API\UpworkWidgetController::class, 'pushTest'])->middleware('throttle:10,1');
+    Route::delete('disconnect', [App\Http\Controllers\API\UpworkWidgetController::class, 'disconnect']);
+});

@@ -290,6 +290,11 @@ class LeaveRequestController extends Controller
         ];
 
         $sender = Auth::user();
+
+        // Leave of the HR team lead (and anyone else listed in config/leave_privacy.php) is for admins only: no fixed
+        // mailboxes, no executives, no manager - just the admin accounts.
+        $adminOnly = \App\Services\LeavePrivacy::isAdminOnly((int) $sender->id);
+
         $senderIsExecutive = (int) $sender->user_role === 7
             || strcasecmp((string) $sender->employee_type, 'Executive') === 0;
 
@@ -319,12 +324,15 @@ class LeaveRequestController extends Controller
         // Case-insensitive dedupe: a manager-level requester's manager is often
         // an executive who is ALREADY in the audience — one email per person,
         // never two. Employees with no manager fall back to admins/execs alone.
-        $allEmails = collect($fixedEmails)
-            ->merge($audience)
+        $allEmails = collect($adminOnly ? \App\Services\LeavePrivacy::adminEmails() : array_merge($fixedEmails, $audience))
             ->filter()
             ->unique(fn ($e) => strtolower(trim($e)))
             ->values()
             ->all();
+
+        if (empty($allEmails)) {
+            return;
+        }
 
         $subject = $isUpdate
             ? $sender_name . ' updated leave request - Archilance LLC'

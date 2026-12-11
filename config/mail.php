@@ -14,7 +14,12 @@ return [
     |
     */
 
-    'default' => env('MAIL_MAILER', 'log'),
+    // When the mailer is plain "smtp" (Microsoft 365 here), email goes through the "resilient" chain below instead: SMTP first,
+    // then PHP's own mail(), then the log - so a problem with the SMTP account (expired subscription, wrong password, provider
+    // down) can no longer turn every action that sends an email into a server error. Set MAIL_FALLBACK=false to switch it off.
+    'default' => (env('MAIL_MAILER', 'log') === 'smtp' && filter_var(env('MAIL_FALLBACK', true), FILTER_VALIDATE_BOOLEAN))
+        ? 'resilient'
+        : env('MAIL_MAILER', 'log'),
 
     /*
     |--------------------------------------------------------------------------
@@ -45,7 +50,8 @@ return [
             'port' => env('MAIL_PORT', 2525),
             'username' => env('MAIL_USERNAME'),
             'password' => env('MAIL_PASSWORD'),
-            'timeout' => null,
+            // fail fast (default would wait a minute) so the fallback below takes over quickly
+            'timeout' => (int) env('MAIL_TIMEOUT', 12),
             'local_domain' => env('MAIL_EHLO_DOMAIN', parse_url(env('APP_URL', 'http://localhost'), PHP_URL_HOST)),
         ],
 
@@ -86,6 +92,21 @@ return [
                 'log',
             ],
             'retry_after' => 60,
+        ],
+
+        // SMTP -> PHP mail() -> log. A transport that failed is skipped for a minute, so later emails do not wait for it again.
+        'resilient' => [
+            'transport' => 'failover',
+            'mailers' => [
+                'smtp',
+                'phpmail',
+                'log',
+            ],
+            'retry_after' => 60,
+        ],
+
+        'phpmail' => [
+            'transport' => 'phpmail',
         ],
 
         'roundrobin' => [

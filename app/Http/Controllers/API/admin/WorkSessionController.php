@@ -332,6 +332,78 @@ class WorkSessionController extends Controller
     }
 
     /**
+     * Change the start and/or end time of a session (PUT .../work-session/{id}/times). Admin only (route group).
+     * Body: start_date + start_time and/or end_date + end_time, reason (required), force (allow overlap), source (admin|mcp).
+     * Every change is kept in session_time_edits with the old and new times.
+     */
+    public function updateTimes(Request $request, $id)
+    {
+        $v = \Illuminate\Support\Facades\Validator::make($request->all(), [
+            'start_date' => 'nullable|required_with:start_time|date',
+            'start_time' => 'nullable|required_with:start_date|date_format:H:i,H:i:s',
+            'end_date' => 'nullable|required_with:end_time|date',
+            'end_time' => 'nullable|required_with:end_date|date_format:H:i,H:i:s',
+            'reason' => 'required|string|min:3|max:500',
+            'force' => 'nullable|boolean',
+        ]);
+        if ($v->fails()) {
+            return response()->json(['message' => $v->errors()->first(), 'errors' => $v->errors()], 422);
+        }
+        if (!$request->filled('start_date') && !$request->filled('end_date')) {
+            return response()->json(['message' => 'Give a new start time, a new end time, or both.'], 422);
+        }
+
+        $session = WorkSession::find($id);
+        if (!$session) {
+            return response()->json(['message' => 'Work session not found.'], 404);
+        }
+
+        $new = [];
+        if ($request->filled('start_date')) {
+            $new['start'] = $request->start_date . ' ' . $request->start_time;
+        }
+        if ($request->filled('end_date')) {
+            $new['end'] = $request->end_date . ' ' . $request->end_time;
+        }
+
+        $source = $request->input('source') === 'mcp' ? 'mcp' : 'admin';
+        [$updated, $error] = \App\Services\SessionTimeEdits::apply($session, $new, Auth::id(), $source, (string) $request->reason, (bool) $request->boolean('force'));
+        if ($error) {
+            return response()->json(['message' => $error], 422);
+        }
+
+        return response()->json([
+            'message' => 'Session times updated.',
+            'work_session' => $updated,
+            'history' => \App\Services\SessionTimeEdits::history((int) $updated->id),
+        ]);
+    }
+
+    /** Edit history of one session (GET .../work-session/{id}/edits). */
+    public function timeHistory($id)
+    {
+        return response()->json(['history' => \App\Services\SessionTimeEdits::history((int) $id)]);
+    }
+
+    /**
+     * Sessions that look wrong (GET .../work-session-review): started long before the server heard about them,
+     * plus sessions the late-start guard already corrected and nobody has looked at.
+     */
+    public function review(Request $request)
+    {
+        return response()->json([
+            'suspects' => \App\Services\SessionTimeEdits::suspects(
+                (int) $request->input('days', 120),
+                (int) $request->input('min_lag_minutes', 120),
+                (int) $request->input('limit', 200),
+                $request->filled('employee_id') ? (int) $request->employee_id : null
+            ),
+            'auto_corrected' => \App\Services\SessionTimeEdits::guardPending(),
+            'history_ready' => \App\Services\SessionTimeEdits::tableReady(),
+        ]);
+    }
+
+    /**
      * Add manual time ON BEHALF of another employee (POST .../other-manual-time).
      *
      * Reachable from the admin and employee route groups, so it checks WHO is

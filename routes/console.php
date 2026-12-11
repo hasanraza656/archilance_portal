@@ -22,6 +22,15 @@ Schedule::call(function () {
     Artisan::call('notify:due-reminders');
 })->dailyAt('08:00');
 
+// Meetings: close empty meeting links (so recordings get prepared) every few minutes, and remove recordings kept on the
+// call server once they are older than the retention period (30 days) each night.
+Schedule::call(function () {
+    Artisan::call('calls:sweep');
+})->everyFiveMinutes();
+Schedule::call(function () {
+    Artisan::call('calls:purge-recordings');
+})->dailyAt('03:30');
+
 // New month's payroll draft (nothing is approved or paid automatically). Safe to run daily: it
 // does nothing when the month already has a live run, and a missed day is caught up the next morning.
 Schedule::call(function () {
@@ -79,3 +88,9 @@ Schedule::call(function () {
 Schedule::call(function () {
     Artisan::call('calendar:sync');
 })->everyThirtyMinutes();
+
+// Inbox Glance: check connected Upwork inboxes (read-only) and push a silent refresh to the phone when the unread list
+// changes, including when a message is read. Does nothing until UPWORK_WIDGET_ENABLED=true.
+Schedule::call(function () {
+    Artisan::call('upwork-widget:poll');
+})->everyMinute();

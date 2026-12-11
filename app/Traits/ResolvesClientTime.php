@@ -30,7 +30,17 @@ trait ResolvesClientTime
     {
         if (!empty($utc)) {
             try {
-                return Carbon::parse($utc)->setTimezone(config('app.timezone'));
+                $moment = Carbon::parse($utc)->setTimezone(config('app.timezone'));
+
+                // Nothing the tracker reports can have happened in the future. A computer whose clock runs fast
+                // (wrong date, dead battery) would otherwise create sessions and pictures dated hours ahead.
+                // Two minutes of slack covers ordinary small clock differences.
+                $now = Carbon::now(config('app.timezone'));
+                if ($moment->gt($now->copy()->addMinutes(2))) {
+                    return $now;
+                }
+
+                return $moment;
             } catch (\Throwable $e) {
                 // Unparseable → fall through to the safe fallback (never crash).
             }

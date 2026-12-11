@@ -15,6 +15,7 @@ class ChatSchema
 {
     private static ?bool $ready = null;
     private static ?bool $video = null;
+    private static ?bool $idempotent = null;
 
     public static function ready(): bool
     {
@@ -50,10 +51,25 @@ class ChatSchema
         return self::$video;
     }
 
+    /** Whether chats.client_id exists (the chat-client-id update): a message sent twice by a retry is then stored once. Optional. */
+    public static function idempotent(): bool
+    {
+        if (self::$idempotent === null) {
+            try {
+                self::$idempotent = Schema::hasColumn('chats', 'client_id');
+            } catch (\Throwable $e) {
+                self::$idempotent = false;
+            }
+        }
+
+        return self::$idempotent;
+    }
+
     /** Tests (and the one-off "just applied" case) can ask again. */
     public static function flush(): void
     {
         self::$ready = null;
         self::$video = null;
+        self::$idempotent = null;
     }
 }

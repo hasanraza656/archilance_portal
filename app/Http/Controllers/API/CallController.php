@@ -4,8 +4,10 @@ namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
 use App\Models\Call;
+use App\Models\CallGuest;
 use App\Models\CallParticipant;
 use App\Models\User;
+use App\Services\CallRecordings;
 use App\Services\CallSignal;
 use App\Services\ChatCore;
 use App\Services\FcmService;
@@ -45,7 +47,7 @@ class CallController extends Controller
         return response()->json(['enabled' => false, 'message' => 'Video calls are not available yet.'], 503);
     }
 
-    private function isAdmin(User $u): bool
+    public function isAdmin(User $u): bool
     {
         return in_array((int) $u->user_role, [1, 2], true);
     }
@@ -60,7 +62,7 @@ class CallController extends Controller
         return CallParticipant::where('call_id', $call->id)->where('user_id', $userId)->first();
     }
 
-    private function canModerate(Call $call, User $u): bool
+    public function canModerate(Call $call, User $u): bool
     {
         if ($this->isAdmin($u) || (int) $call->host_id === (int) $u->id) {
             return true;
@@ -75,6 +77,28 @@ class CallController extends Controller
         return $this->isAdmin($u) || $this->member($call, $u->id) !== null;
     }
 
+    /** Who may use calls at all: the team, and customers with the people on their team. */
+    public function canUseCalls(User $u): bool
+    {
+        return ChatCore::isStaff($u) || ChatCore::isCustomerSide($u);
+    }
+
+    /**
+     * May $me call $other? Team members can call each other; a customer (or their team member) can only call, and be
+     * called by, the people they are allowed to chat with.
+     */
+    private function mayCall(User $me, User $other): bool
+    {
+        if (ChatCore::isStaff($me) && ChatCore::isStaff($other)) {
+            return true;
+        }
+        if (!$this->canUseCalls($me) || !$this->canUseCalls($other)) {
+            return false;
+        }
+
+        return ChatCore::canChatWith($me, $other);
+    }
+
     /** A recording is for the people who were actually in the call (joined at least once), and for admins. */
     private function wasInCall(Call $call, User $u): bool
     {
@@ -87,7 +111,7 @@ class CallController extends Controller
 
     private function joinedCount(Call $call): int
     {
-        return CallParticipant::where('call_id', $call->id)->where('status', 'joined')->count();
+        return $call->joinedTotal(); // team members and guests
     }
 
     /* ---------------------------------------------------------------------------------------------- */
@@ -111,7 +135,7 @@ class CallController extends Controller
             return response()->json(['enabled' => false], 200);
         }
         $user = Auth::user();
-        if (!ChatCore::isStaff($user)) {
+        if (!$this->canUseCalls($user)) {
             return response()->json(['enabled' => false], 200);
         }
         $kind = $request->query('kind') === 'tracker' ? 'tracker' : 'portal';
@@ -167,11 +191,15 @@ class CallController extends Controller
             ->selectRaw('call_id, COUNT(*) as n')->groupBy('call_id')->pluck('n', 'call_id');
         $who = CallParticipant::whereIn('call_id', $ids)->whereNotNull('joined_at')->orderBy('joined_at')
             ->with('user:id,name,profile_pic,gender')->get()->groupBy('call_id');
+        $guestCounts = Call::hasGuestsTable()
+            ? CallGuest::whereIn('call_id', $ids)->whereNotNull('joined_at')->selectRaw('call_id, COUNT(*) as n')->groupBy('call_id')->pluck('n', 'call_id')
+            : collect();
 
         return response()->json([
-            'data' => $page->getCollection()->map(function (Call $c) use ($counts, $who) {
+            'data' => $page->getCollection()->map(function (Call $c) use ($counts, $who, $guestCounts) {
                 $row = $this->present($c, false);
-                $row['people'] = (int) ($counts[$c->id] ?? 0);
+                $row['guests'] = (int) ($guestCounts[$c->id] ?? 0);
+                $row['people'] = (int) ($counts[$c->id] ?? 0) + $row['guests'];
                 // the first few people who were in it, for the little circle pictures on the card
                 $row['people_list'] = ($who[$c->id] ?? collect())->take(8)->map(fn ($p) => [
                     'user_id' => (int) $p->user_id,
@@ -193,8 +221,8 @@ class CallController extends Controller
             return $this->unavailable();
         }
         $me = Auth::user();
-        if (!ChatCore::isStaff($me)) {
-            return response()->json(['message' => 'Calls are for the Archilance team.'], 403);
+        if (!$this->canUseCalls($me)) {
+            return response()->json(['message' => 'Calls are not available for this account.'], 403);
         }
 
         $data = $request->validate([
@@ -223,8 +251,8 @@ class CallController extends Controller
         }
 
         $targets = $targets->unique()->reject(fn ($id) => $id === (int) $me->id)->values();
-        $targets = User::whereIn('id', $targets)->get(['id', 'user_role'])
-            ->filter(fn ($u) => ChatCore::isStaff($u))->pluck('id')->map(fn ($v) => (int) $v)->values();
+        $targets = User::whereIn('id', $targets)->get()
+            ->filter(fn ($u) => $this->mayCall($me, $u))->pluck('id')->map(fn ($v) => (int) $v)->values();
 
         if ($data['kind'] === 'direct' && $targets->count() !== 1) {
             return response()->json(['message' => 'Choose one person to call.'], 422);
@@ -272,10 +300,10 @@ class CallController extends Controller
         }
         $call = $this->findCall($code);
         $me = Auth::user();
-        if (!$call || !ChatCore::isStaff($me)) {
+        if (!$call || !$this->canUseCalls($me)) {
             return response()->json(['message' => 'Call not found.'], 404);
         }
-        // Meeting links work for any staff member; direct / group calls only for people who were invited.
+        // Meeting links work for anybody signed in; direct / group calls only for people who were invited.
         if (!$this->canSee($call, $me) && $call->kind !== 'meeting') {
             return response()->json(['message' => 'Call not found.'], 404);
         }
@@ -291,8 +319,11 @@ class CallController extends Controller
         }
         $call = $this->findCall($code);
         $me = Auth::user();
-        if (!$call || !ChatCore::isStaff($me)) {
+        if (!$call || !$this->canUseCalls($me)) {
             return response()->json(['message' => 'Call not found.'], 404);
+        }
+        if ($call->isCancelled()) {
+            return response()->json(['message' => 'This meeting was cancelled.', 'ended' => true], 410);
         }
         if ($call->isEnded()) {
             return response()->json(['message' => 'This call has ended.', 'ended' => true], 410);
@@ -300,6 +331,10 @@ class CallController extends Controller
         $member = $this->member($call, $me->id);
         if (!$member && !$this->isAdmin($me) && $call->kind !== 'meeting') {
             return response()->json(['message' => 'You were not invited to this call.'], 403);
+        }
+        // A scheduled meeting opens for everybody a little before it starts; its host and admins can always enter.
+        if ($call->isMeeting() && $call->scheduled_at && !$this->canModerate($call, $me) && ($wait = $call->opensInSeconds()) > 0) {
+            return response()->json(['message' => 'This meeting has not opened yet.', 'opens_in' => $wait, 'scheduled_at' => $call->scheduled_at->toIso8601String()], 425);
         }
         if ((!$member || $member->status !== 'joined') && $this->joinedCount($call) >= (int) config('calls.max_participants')) {
             return response()->json(['message' => 'This call is full.', 'full' => true], 409);
@@ -313,6 +348,9 @@ class CallController extends Controller
         $updates = [];
         if ($call->status !== 'live') {
             $updates = ['status' => 'live', 'started_at' => $call->started_at ?: now()];
+            if ($call->isMeeting()) {
+                LiveKit::createRoom($call->roomName(), (int) config('calls.max_participants'));
+            }
         }
         if ($call->record && $call->recording_state === 'none' && $this->joinedCount($call) >= 2) {
             $updates['recording_state'] = 'recording';
@@ -381,8 +419,10 @@ class CallController extends Controller
             $member->update(['status' => 'left', 'left_at' => now()]);
         }
 
-        if (!$call->isEnded() && $this->joinedCount($call) === 0) {
+        if (!$call->isEnded() && !$call->isCancelled() && $this->joinedCount($call) === 0 && !$call->isMeeting()) {
             // The last person left (or the host hung up before anybody answered).
+            // A meeting link is different: it stays open for a few minutes so somebody who left by mistake can come back;
+            // the call server closes the room when it has stayed empty (webhook), or `calls:sweep` does.
             $this->finish($call, 'ended');
         }
 
@@ -403,8 +443,8 @@ class CallController extends Controller
         }
         $data = $request->validate(['user_ids' => 'required|array|min:1|max:79', 'user_ids.*' => 'integer']);
 
-        $ids = User::whereIn('id', $data['user_ids'])->get(['id', 'user_role'])
-            ->filter(fn ($u) => ChatCore::isStaff($u))->pluck('id')->map(fn ($v) => (int) $v);
+        $ids = User::whereIn('id', $data['user_ids'])->get()
+            ->filter(fn ($u) => $this->mayCall($me, $u))->pluck('id')->map(fn ($v) => (int) $v);
 
         $ring = [];
         foreach ($ids as $id) {
@@ -461,6 +501,7 @@ class CallController extends Controller
         $data = $request->validate([
             'action' => 'required|in:mute_mic,camera_off,screen_off,remove,mute_all,cohost,uncohost',
             'user_id' => 'nullable|integer',
+            'identity' => 'nullable|string|max:16', // a guest: "g12"
         ]);
         $room = $call->roomName();
 
@@ -472,8 +513,41 @@ class CallController extends Controller
                 }
                 $n += LiveKit::muteTracks($room, (string) $p->user_id, 'mic');
             }
+            if (Call::hasGuestsTable()) {
+                foreach ($call->guests()->where('status', 'joined')->get() as $g) {
+                    $n += LiveKit::muteTracks($room, $g->identity(), 'mic');
+                }
+            }
 
             return response()->json(['ok' => true, 'muted' => $n]);
+        }
+
+        // Someone who joined with just a name (no account): the host can mute, switch off or remove them.
+        $guestId = CallGuest::idFromIdentity($data['identity'] ?? null);
+        if ($guestId !== null && Call::hasGuestsTable()) {
+            $guest = CallGuest::where('call_id', $call->id)->find($guestId);
+            if (!$guest) {
+                return response()->json(['message' => 'That person is not in this call.'], 404);
+            }
+            switch ($data['action']) {
+                case 'mute_mic':
+                    LiveKit::muteTracks($room, $guest->identity(), 'mic');
+                    break;
+                case 'camera_off':
+                    LiveKit::muteTracks($room, $guest->identity(), 'camera');
+                    break;
+                case 'screen_off':
+                    LiveKit::muteTracks($room, $guest->identity(), 'screen');
+                    break;
+                case 'remove':
+                    $guest->update(['status' => 'left', 'left_at' => now()]);
+                    LiveKit::removeParticipant($room, $guest->identity());
+                    break;
+                default:
+                    return response()->json(['message' => 'A guest cannot be made a co-host.'], 422);
+            }
+
+            return response()->json(['ok' => true, 'call' => $this->present($call->fresh(), true)]);
         }
 
         $targetId = (int) ($data['user_id'] ?? 0);
@@ -555,6 +629,21 @@ class CallController extends Controller
      */
     private function dropRecordingFiles(Call $call): bool
     {
+        // A recording kept on the call server: ask the recorder to delete the video and its picture.
+        if ($call->recording_store === 'vps') {
+            if (!CallRecordings::erase($call->recording_path)) {
+                return false;
+            }
+            if ($this->hasThumbColumn() && $call->recording_thumb) {
+                CallRecordings::erase($call->recording_thumb); // a stray picture is harmless
+            }
+            $call->update(array_merge(
+                ['recording_state' => 'deleted', 'recording_path' => null, 'recording_size' => null, 'recording_seconds' => null, 'recording_expires_at' => null],
+                $this->hasThumbColumn() ? ['recording_thumb' => null] : []
+            ));
+
+            return true;
+        }
         if ($call->recording_path) {
             try {
                 $drive = new OneDriveService();
@@ -605,7 +694,7 @@ class CallController extends Controller
         }
         if ($call->recording_path || ($this->hasThumbColumn() && $call->recording_thumb)) {
             if (!$this->dropRecordingFiles($call)) {
-                return response()->json(['message' => 'The recording could not be removed from OneDrive right now. Nothing was deleted; please try again.'], 502);
+                return response()->json(['message' => 'The recording could not be removed right now. Nothing was deleted; please try again.'], 502);
             }
         } else {
             // never recorded, or the recording is still being prepared: a late upload from the recorder is discarded
@@ -620,7 +709,7 @@ class CallController extends Controller
     public function thumb(string $code)
     {
         $call = $this->hasThumbColumn() ? $this->findCall($code) : null;
-        if (!$call || $call->recording_state !== 'ready' || !$call->recording_thumb) {
+        if (!$call || $call->recording_state !== 'ready' || !$call->recording_thumb || $call->recording_store === 'vps') {
             return response('', 404);
         }
         try {
@@ -653,6 +742,9 @@ class CallController extends Controller
         if ($call->recording_state !== 'ready' || !$this->hasThumbColumn() || !$call->recording_thumb) {
             return null;
         }
+        if ($call->recording_store === 'vps') {
+            return CallRecordings::link($call->recording_thumb, false, 720); // absolute address on the call server
+        }
 
         return URL::temporarySignedRoute('calls.thumb', now()->addHours(12), ['code' => $call->code, 'v' => optional($call->updated_at)->timestamp ?? 0], absolute: false);
     }
@@ -676,7 +768,7 @@ class CallController extends Controller
         }
 
         if (!$this->dropRecordingFiles($call)) {
-            return response()->json(['message' => 'The recording could not be removed from OneDrive right now. Nothing was deleted; please try again.'], 502);
+            return response()->json(['message' => 'The recording could not be removed right now. Nothing was deleted; please try again.'], 502);
         }
         \Log::info("Call recording {$call->code} deleted by user {$me->id}");
 
@@ -694,8 +786,24 @@ class CallController extends Controller
         if (!$call || !$this->wasInCall($call, $me)) {
             return response()->json(['message' => 'Recording not found.'], 404);
         }
+        if ($call->recording_state === 'expired') {
+            return response()->json(['state' => 'expired', 'message' => 'This recording was kept for ' . CallRecordings::retentionDays() . ' days and has been removed.'], 410);
+        }
         if ($call->recording_state !== 'ready' || !$call->recording_path) {
             return response()->json(['state' => $call->recording_state, 'message' => 'The recording is not ready yet.'], 409);
+        }
+        // Kept on the call server: short-lived signed links to play it and to download it.
+        if ($call->recording_store === 'vps') {
+            $play = CallRecordings::link($call->recording_path, false);
+            $save = CallRecordings::link($call->recording_path, true);
+            if (!$play || !$save) {
+                return response()->json(['message' => 'The recording could not be opened right now. Try again in a moment.'], 502);
+            }
+
+            return response()->json([
+                'url' => $play, 'download_url' => $save, 'size' => $call->recording_size, 'seconds' => $call->recording_seconds,
+                'store' => 'vps', 'expires_at' => $call->recording_expires_at ? $call->recording_expires_at->toIso8601String() : null,
+            ]);
         }
         try {
             $url = (new OneDriveService())->getDirectFileUrl($call->recording_path);
@@ -703,7 +811,7 @@ class CallController extends Controller
             return response()->json(['message' => 'The recording could not be opened right now. Try again in a moment.'], 502);
         }
 
-        return response()->json(['url' => $url, 'size' => $call->recording_size, 'seconds' => $call->recording_seconds]);
+        return response()->json(['url' => $url, 'download_url' => $url, 'size' => $call->recording_size, 'seconds' => $call->recording_seconds, 'store' => 'onedrive']);
     }
 
     /* ---------------------------------------------------------------------------------------------- */
@@ -725,6 +833,9 @@ class CallController extends Controller
         $call->update($updates);
         CallParticipant::where('call_id', $call->id)->where('status', 'joined')->update(['status' => 'left', 'left_at' => now()]);
         CallParticipant::where('call_id', $call->id)->where('status', 'invited')->where('user_id', '!=', $call->host_id)->update(['status' => 'missed']);
+        if (Call::hasGuestsTable()) {
+            CallGuest::where('call_id', $call->id)->where('status', 'joined')->update(['status' => 'left', 'left_at' => now()]);
+        }
         LiveKit::deleteRoom($call->roomName());
     }
 
@@ -768,7 +879,7 @@ class CallController extends Controller
     }
 
     /** Absolute address of a profile picture (the tracker card cannot use the portal's relative paths). */
-    private function picUrl(?string $path): ?string
+    public function picUrl(?string $path): ?string
     {
         if (!$path) {
             return null;
@@ -827,7 +938,7 @@ class CallController extends Controller
     }
 
     /** @return array<string, mixed> */
-    private function present(Call $call, bool $withPeople): array
+    public function present(Call $call, bool $withPeople): array
     {
         $out = [
             'code' => $call->code,
@@ -844,9 +955,20 @@ class CallController extends Controller
             'started_at' => $call->started_at ? $call->started_at->toIso8601String() : null,
             'ended_at' => $call->ended_at ? $call->ended_at->toIso8601String() : null,
             'created_at' => $call->created_at ? $call->created_at->toIso8601String() : null,
-            'url' => rtrim((string) config('calls.portal_url'), '/') . '/call/' . $call->code,
+            // A meeting's link is the public one (opens without an account); ringing calls keep the in-portal address.
+            'url' => rtrim((string) config('calls.portal_url'), '/') . ($call->isMeeting() ? '/meet/' : '/call/') . $call->code,
             'max_participants' => (int) config('calls.max_participants'),
         ];
+        if ($call->isMeeting()) {
+            $out['scheduled_at'] = $call->scheduled_at ? $call->scheduled_at->toIso8601String() : null;
+            $out['duration_min'] = $call->duration_min ? (int) $call->duration_min : null;
+            $out['description'] = $call->description;
+            $out['guests_allowed'] = (bool) ($call->guests_allowed ?? true);
+        }
+        if ($call->recording_store) {
+            $out['recording_store'] = $call->recording_store;
+            $out['recording_expires_at'] = $call->recording_expires_at ? $call->recording_expires_at->toIso8601String() : null;
+        }
         if ($withPeople) {
             $rows = $call->participants()->with('user:id,name,profile_pic,user_role,employee_team')->get();
             $out['participants'] = $rows->map(fn ($p) => [

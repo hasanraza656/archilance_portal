@@ -53,6 +53,15 @@ class PayrollGenerator
         // Only real, current employees — a soft-deleted or non-employee account
         // with a stale salary profile must never be swept into payroll.
         $users = $this->staffFor($profiles->pluck('user_id')->all(), $month);
+        // Outsource-department staff are not on the monthly payroll (the same rule that keeps them off the Salaries list).
+        // Say so in the result instead of leaving them out silently.
+        foreach ($this->outsourcedNames($profiles->pluck('user_id')->all(), $month) as $name) {
+            $this->skipped[] = ['name' => $name, 'reason' => 'Outsource department'];
+        }
+        // People whose salary is On Hold are not paid through payroll: say so in the result instead of leaving them out silently.
+        foreach ($this->onHoldNames($month) as $name) {
+            $this->skipped[] = ['name' => $name, 'reason' => 'Salary on hold'];
+        }
         // Service providers are paid through the same profiles; they have no user account, so they come from their own table.
         $payees = $this->activePayees($profiles->pluck('user_id')->all());
 
@@ -389,24 +398,144 @@ class PayrollGenerator
     {
         $start = $month->copy()->startOfMonth();
 
+        $query = User::withTrashed()
+            ->whereIn('id', $ids)
+            ->whereNotIn('id', \App\Support\PayrollAccess::testUserIds()) // test accounts are never paid
+            ->where('user_role', 3)
+            ->where(function ($q) use ($start) {
+                $q->whereNull('deleted_at')->orWhere('deleted_at', '>=', $start);
+            });
+
+        return self::withoutOutsource($query)->get()->keyBy('id');
+    }
+
+    /** Why a payslip was taken out because the person's salary status is not Active. */
+    public const HOLD_REASON = 'Salary is on hold';
+
+    /**
+     * Keeps payslips in step with the person's SALARY STATUS. A salary that is On Hold (or Inactive) is not paid through
+     * payroll: any unpaid payslip of theirs in a run that is not closed becomes Skipped (reason "Salary is on hold"; it then
+     * drops out of the run totals and out of approve / pay). When the salary is Active again those payslips come back,
+     * but only the ones THIS rule skipped - a payslip someone skipped by hand stays skipped. Paid payslips are never touched.
+     * Returns how many payslips changed.
+     */
+    public function syncHoldState(int $userId, ?int $actorId = null): int
+    {
+        $profile = SalaryProfile::where('user_id', $userId)->first();
+        if (!$profile) {
+            return 0;
+        }
+
+        $held = ($profile->status ?: 'Active') !== 'Active';
+        $hasReason = PayrollSchema::has('payslips', 'status_reason');
+        $runs = PayrollRun::whereNotIn('status', [PayrollRun::CLOSED, PayrollRun::CANCELLED])->get()->keyBy('id');
+        if ($runs->isEmpty()) {
+            return 0;
+        }
+
+        $changed = 0;
+        $touched = [];
+        foreach (Payslip::where('user_id', $userId)->whereIn('payroll_run_id', $runs->keys()->all())->get() as $slip) {
+            $from = $slip->status;
+            if ($held && in_array($from, ['Pending', 'Approved'], true)) {
+                $slip->status = 'Skipped';
+                if ($hasReason) {
+                    $slip->status_reason = self::HOLD_REASON;
+                }
+                $action = 'payslip.skipped';
+            } elseif (!$held && $hasReason && $from === 'Skipped' && $slip->status_reason === self::HOLD_REASON) {
+                $slip->status = $runs[$slip->payroll_run_id]->status === PayrollRun::APPROVED ? 'Approved' : 'Pending';
+                $slip->status_reason = null;
+                $action = 'payslip.unskipped';
+            } else {
+                continue;
+            }
+            $slip->save();
+            PayrollAudit::log($action, (int) $slip->payroll_run_id, (int) $slip->id, $userId, $from, $slip->status, (float) $slip->net_amount, $held ? self::HOLD_REASON : 'Salary is active again', $actorId);
+            $touched[$slip->payroll_run_id] = true;
+            $changed++;
+        }
+
+        foreach (array_keys($touched) as $runId) {
+            $runs[$runId]->recalculate();
+        }
+
+        return $changed;
+    }
+
+    /** Names of staff whose salary is On Hold (still here this month), for the "Left out" message of a generated run. */
+    private function onHoldNames(Carbon $month): array
+    {
+        $ids = SalaryProfile::where('status', 'On Hold')->where('monthly_salary', '>', 0)->pluck('user_id')->all();
+        if (!$ids) {
+            return [];
+        }
+        $start = $month->copy()->startOfMonth();
+
         return User::withTrashed()
             ->whereIn('id', $ids)
             ->where('user_role', 3)
             ->where(function ($q) use ($start) {
                 $q->whereNull('deleted_at')->orWhere('deleted_at', '>=', $start);
             })
-            ->get()
-            ->keyBy('id');
+            ->orderBy('name')
+            ->pluck('name')
+            ->all();
+    }
+
+    /** Outsource-department staff are outside the monthly payroll (and the company leave policy). */
+    public static function isOutsource(object $user): bool
+    {
+        $type = strtolower(trim((string) ($user->employee_type ?? '')));
+        $team = strtolower(trim((string) ($user->employee_team ?? '')));
+
+        return $type === 'outsource' || $team === 'outsource department';
+    }
+
+    /** Query constraint: leaves outsource staff out (null-safe, case-insensitive). */
+    public static function withoutOutsource($query)
+    {
+        return $query
+            ->where(function ($w) {
+                $w->whereNull('employee_type')->orWhereRaw('LOWER(TRIM(employee_type)) <> ?', ['outsource']);
+            })
+            ->where(function ($w) {
+                $w->whereNull('employee_team')->orWhereRaw('LOWER(TRIM(employee_team)) <> ?', ['outsource department']);
+            });
+    }
+
+    /** Names of outsource staff (still around this month) who have a salary profile but are left out of the run. */
+    private function outsourcedNames(array $ids, Carbon $month): array
+    {
+        $start = $month->copy()->startOfMonth();
+
+        return User::withTrashed()
+            ->whereIn('id', $ids)
+            ->where('user_role', 3)
+            ->where(function ($q) use ($start) {
+                $q->whereNull('deleted_at')->orWhere('deleted_at', '>=', $start);
+            })
+            ->where(function ($w) {
+                $w->whereRaw('LOWER(TRIM(employee_type)) = ?', ['outsource'])
+                    ->orWhereRaw('LOWER(TRIM(employee_team)) = ?', ['outsource department']);
+            })
+            ->orderBy('name')
+            ->pluck('name')
+            ->all();
     }
 
     /**
-     * The last day someone is paid for, or null for everyone still here.
-     * An offboarding record wins; otherwise a deleted account falls back to its hire end date, then the deletion date.
+     * The last day someone is paid for, or null for everyone with no end date.
+     * The hire end date wins (offboarding keeps it in step); without one an offboarding record's last day is used (set from the employee form or the Salaries table - it counts
+     * for someone who still has an account too); a deleted account without one falls back to the deletion date.
      */
     public function lastDay(object $user): ?Carbon
     {
         $id = (int) ($user->id ?? 0);
-        if ($id > 0 && $id < PayrollPayee::BASE) {
+        // Offboarding writes the last working day into users.hire_end_date too, so the two normally agree. When they differ,
+        // the hire end date is the newer edit (employee form / Salaries table) and wins; the offboarding date is the fallback.
+        $set = $user->hire_end_date ?? null;
+        if ($id > 0 && $id < PayrollPayee::BASE && !$set) {
             $o = \App\Models\Offboarding::forUser($id);
             if ($o && $o->last_working_day) {
                 return Carbon::parse($o->last_working_day)->startOfDay();
@@ -414,16 +543,113 @@ class PayrollGenerator
         }
 
         $deleted = $user->deleted_at ?? null;
-        if (!$deleted) {
-            return null;
-        }
         $end = $user->hire_end_date ?? null;
+        if (!$deleted) {
+            if (!$end) {
+                return null;
+            }
+            try {
+                return Carbon::parse($end)->startOfDay();
+            } catch (\Throwable $e) {
+                return null;
+            }
+        }
 
         try {
             return Carbon::parse($end ?: $deleted)->startOfDay();
         } catch (\Throwable $e) {
             return Carbon::parse($deleted)->startOfDay();
         }
+    }
+
+    /**
+     * The name, email, title, team and joining date printed on an UNPAID payslip follow the person's record (a payslip keeps
+     * its own copy so a paid one never changes). Returns true when something changed.
+     */
+    public function refreshDetails(Payslip $slip, User $who, ?int $actorId = null): bool
+    {
+        if ($slip->status === 'Paid') {
+            return false;
+        }
+        $slip->fill(PayrollSchema::only('payslips', [
+            'employee_name'  => $who->name,
+            'employee_email' => $who->email,
+            'designation'    => $who->employee_type,
+            'department'     => $who->employee_team,
+            'joining_date'   => $who->joining_date,
+        ]));
+        if (!$slip->isDirty()) {
+            return false;
+        }
+        $fields = implode(', ', array_keys($slip->getDirty()));
+        $oldName = (string) $slip->getOriginal('employee_name');
+        $slip->save();
+        PayrollAudit::log('payslip.details_updated', (int) $slip->payroll_run_id, (int) $slip->id, (int) $slip->user_id, $oldName, (string) $slip->employee_name, (float) $slip->net_amount, 'Updated from the employee record: ' . $fields, $actorId);
+
+        return true;
+    }
+
+    /**
+     * After someone's name / joining date / end date changed: bring their UNPAID payslips in runs that are still open
+     * (Draft, Pending Approval) up to date (printed details, days worked, leave, leaving date) and refresh those runs' totals.
+     * Paid payslips and closed runs are never touched. Returns how many payslips changed.
+     */
+    public function refreshPerson(int $userId, ?int $actorId = null): int
+    {
+        $who = User::withTrashed()->find($userId);
+        if (!$who) {
+            return 0;
+        }
+        $profile = SalaryProfile::where('user_id', $userId)->first();
+        $changed = 0;
+
+        foreach (PayrollRun::whereIn('status', [PayrollRun::DRAFT, PayrollRun::PENDING])->get() as $run) {
+            $month = Carbon::parse($run->period_month)->startOfMonth();
+            $touched = false;
+            foreach (Payslip::where('payroll_run_id', $run->id)->where('user_id', $userId)->where('status', '!=', 'Paid')->get() as $slip) {
+                if ($this->refreshDetails($slip, $who, $actorId)) {
+                    $changed++;
+                    $touched = true;
+                }
+                if ($this->reinstateDateSkipped($slip->fresh(), $who, $profile, $month)) {
+                    $changed++;
+                    $touched = true;
+                }
+                if ($this->refreshSlip($slip->fresh(), $who, $profile, $month, $actorId)) {
+                    $changed++;
+                    $touched = true;
+                }
+            }
+            if ($touched) {
+                $run->recalculate();
+            }
+        }
+
+        return $changed;
+    }
+
+    /**
+     * A payslip that was left out only because of the person's dates ("Left before ...", "Joined on ... and left on ...")
+     * comes back when the dates now allow pay (e.g. the end date was removed or the start date moved). Left-out-by-hand,
+     * on-hold and paid payslips are never touched. Returns true when it was restored.
+     */
+    public function reinstateDateSkipped(Payslip $slip, object $user, ?SalaryProfile $profile, Carbon $month): bool
+    {
+        if ($slip->status !== 'Skipped' || !$profile || ($profile->status ?: 'Active') !== 'Active') {
+            return false;
+        }
+        $reason = (string) ($slip->status_reason ?? '');
+        if (!str_starts_with($reason, 'Left before') && !str_starts_with($reason, 'Joined on')) {
+            return false;
+        }
+        if ($this->plan($profile, $user, $month, true)['skip']) {
+            return false;
+        }
+        $slip->status = 'Pending';
+        $slip->status_reason = null;
+        $slip->save();
+
+        return true;
     }
 
     /**
@@ -435,6 +661,17 @@ class PayrollGenerator
     {
         if (!$profile || !in_array($slip->status, ['Pending', 'Approved'], true)) {
             return false;
+        }
+
+        // A salary that is On Hold (or Inactive) is not part of payroll.
+        if (($profile->status ?: 'Active') !== 'Active') {
+            $slip->status = 'Skipped';
+            if (PayrollSchema::has('payslips', 'status_reason')) {
+                $slip->status_reason = self::HOLD_REASON;
+            }
+            $slip->save();
+
+            return true;
         }
 
         $plan = $this->plan($profile, $user, $month, true);

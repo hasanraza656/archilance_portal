@@ -52,9 +52,71 @@ class FcmService
         }
     }
 
-    private function serviceAccount(): ?array
+    /**
+     * A silent, data-only high-priority push (no title, no sound, nothing shown). It wakes the app for a moment so a
+     * home-screen widget can redraw. Used by the Upwork unread widget. Never throws.
+     */
+    public function sendData(?string $token, array $data, ?string $keyFile = null): bool
     {
-        $path = storage_path('firebase/firebase-key.json');
+        return $this->sendDataDetailed($token, $data, $keyFile)['ok'];
+    }
+
+    /**
+     * Same push, but says WHY when it fails, so a broken Firebase setup can be seen instead of guessed at.
+     * Never throws. `unregistered` = Firebase says this phone address no longer exists (app removed / token rotated).
+     *
+     * @return array{ok:bool,error:?string,unregistered:bool}
+     */
+    public function sendDataDetailed(?string $token, array $data, ?string $keyFile = null): array
+    {
+        if (!$token) {
+            return ['ok' => false, 'error' => 'This phone has not registered for push yet.', 'unregistered' => false];
+        }
+
+        try {
+            // $keyFile lets an app that lives in a different Firebase project use its own key file.
+            $key = $this->serviceAccount($keyFile);
+            if (!$key) {
+                return ['ok' => false, 'error' => 'The Firebase key file was not found on the server.', 'unregistered' => false];
+            }
+            $client = new Client(['timeout' => 15]);
+            $access = $this->accessToken($client, $key, $keyFile ? 'fcm_access_token_' . md5($key['project_id']) : 'fcm_access_token');
+
+            $client->post("https://fcm.googleapis.com/v1/projects/{$key['project_id']}/messages:send", [
+                'headers' => ['Authorization' => 'Bearer ' . $access, 'Content-Type' => 'application/json'],
+                'json' => [
+                    'message' => [
+                        'token' => $token,
+                        'data' => collect($data)->map(fn ($v) => (string) $v)->all(),
+                        'android' => ['priority' => 'HIGH'],
+                    ],
+                ],
+            ]);
+
+            return ['ok' => true, 'error' => null, 'unregistered' => false];
+        } catch (\Throwable $e) {
+            \Log::warning('FCM data push failed: ' . $e->getMessage());
+
+            $status = null;
+            $message = $e->getMessage();
+            if ($e instanceof \GuzzleHttp\Exception\RequestException && $e->hasResponse()) {
+                $j = json_decode((string) $e->getResponse()->getBody(), true);
+                $status = $j['error']['status'] ?? null;
+                $message = ($status ? $status . ': ' : '') . ($j['error']['message'] ?? $e->getMessage());
+            }
+            $message = mb_substr(preg_replace('/\s+/', ' ', (string) $message), 0, 220);
+
+            return [
+                'ok' => false,
+                'error' => $message,
+                'unregistered' => in_array($status, ['UNREGISTERED', 'NOT_FOUND'], true),
+            ];
+        }
+    }
+
+    private function serviceAccount(?string $keyFile = null): ?array
+    {
+        $path = $keyFile ?: storage_path('firebase/firebase-key.json');
         if (!is_file($path)) {
             return null;
         }
@@ -62,9 +124,9 @@ class FcmService
         return json_decode((string) file_get_contents($path), true) ?: null;
     }
 
-    private function accessToken(Client $client, array $key): string
+    private function accessToken(Client $client, array $key, string $cacheKey = 'fcm_access_token'): string
     {
-        return Cache::remember('fcm_access_token', now()->addMinutes(50), function () use ($client, $key) {
+        return Cache::remember($cacheKey, now()->addMinutes(50), function () use ($client, $key) {
             $now = time();
             $b64 = fn ($v) => rtrim(strtr(base64_encode(json_encode($v)), '+/', '-_'), '=');
             $unsigned = $b64(['alg' => 'RS256', 'typ' => 'JWT']) . '.' . $b64([

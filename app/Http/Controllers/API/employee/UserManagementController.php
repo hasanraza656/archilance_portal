@@ -481,6 +481,13 @@ class UserManagementController extends Controller
         $updateData += $this->hireEndDateData($request);
         $updateData += $this->employmentTypeData($request);
 
+        // second email for notifications (only when the form sends it)
+        $second = \App\Services\SecondaryEmail::fromRequest($request, $user);
+        if ($second['problem']) {
+            return $second['problem'];
+        }
+        $updateData += $second['fields'];
+
         $user->update($updateData);
 
         return response()->json($user);

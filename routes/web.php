@@ -48,9 +48,13 @@ Route::get('/onedrive-image', function (Request $request) {
     }
 
     try {
-        $service = app(OneDriveService::class);
+        // Pictures kept in our own public folder (OneDrive off or failing at upload time) are served from there first.
+        $local = null;
+        if (str_starts_with($path, 'uploads/') && !str_contains($path, '..') && \Illuminate\Support\Facades\Storage::disk('public')->exists($path)) {
+            $local = \Illuminate\Support\Facades\Storage::disk('public')->get($path);
+        }
 
-        $contents = $service->streamFile($path);
+        $contents = $local ?? app(OneDriveService::class)->streamFile($path);
 
         // Guess MIME type from extension
         $ext = pathinfo($path, PATHINFO_EXTENSION);

@@ -264,6 +264,7 @@ class HomeStatsController extends Controller
         }
 
         $onLeave = LeaveRequest::whereIn('user_id', $team->pluck('id'))
+            ->whereNotIn('user_id', \App\Services\LeavePrivacy::hiddenFromViewer())
             ->where('status', 'Approved')
             ->whereDate('start_date', '<=', $today->toDateString())
             ->whereDate('end_date', '>=', $today->toDateString())
@@ -292,6 +293,7 @@ class HomeStatsController extends Controller
 
         $rows = LeaveRequest::with('user:id,name,profile_pic')
             ->whereIn('user_id', $teamIds)
+            ->whereNotIn('user_id', \App\Services\LeavePrivacy::hiddenFromViewer())
             ->where(function ($q) use ($today) {
                 $q->where('status', 'Pending')
                     ->orWhere(function ($q2) use ($today) {

@@ -51,7 +51,7 @@ class PayrollApprovalController extends Controller
         // Someone who may not see executives' salaries gets the total of the payslips they CAN see, not the stored total.
         $totalNet = (float) $r->total_net;
         $count = $r->employee_count;
-        if (\App\Support\PayrollAccess::restricted() && $r->run) {
+        if ($r->run) {
             \App\Support\PayrollAccess::restrictRuns([$r->run]);
             $totalNet = (float) $r->run->total_net;
             $count = $r->run->employee_count;

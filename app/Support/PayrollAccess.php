@@ -18,6 +18,11 @@ use Illuminate\Support\Facades\Auth;
  *
  * Applied on the server, to every endpoint that could carry a salary figure, so a hidden salary cannot be read by
  * calling the API directly, and the run totals shown to a restricted person never include a hidden salary.
+ *
+ * TEST ACCOUNTS: a few accounts exist only for testing (default user ids 55, 194, 221, 238; override with
+ * PAYROLL_EXCLUDED_USER_IDS). They are not people and must never be paid, so for EVERYONE (admins included) they are
+ * invisible to payroll: not in the salaries list, not eligible for any month's payroll, not in run totals or reports.
+ * The Payslip and SalaryProfile models carry a global scope with the same list, so no query can pick them up by accident.
  */
 class PayrollAccess
 {
@@ -34,6 +39,18 @@ class PayrollAccess
     public static function isAdmin(): bool
     {
         return (int) (self::viewer()->user_role ?? 0) === 2;
+    }
+
+    /**
+     * Accounts that exist only for testing: never shown, never paid, for every viewer.
+     *
+     * @return int[]
+     */
+    public static function testUserIds(): array
+    {
+        $raw = (string) env('PAYROLL_EXCLUDED_USER_IDS', '55,194,221,238');
+
+        return array_values(array_unique(array_filter(array_map('intval', preg_split('/[\s,;]+/', $raw) ?: []), fn ($v) => $v > 0)));
     }
 
     /** @return int[] */
@@ -61,7 +78,8 @@ class PayrollAccess
     }
 
     /**
-     * User ids whose salaries the viewer must not see: every executive (including former ones) except the viewer.
+     * User ids that must not appear for the viewer: the test accounts (for everyone) plus, for a viewer who may not see
+     * executive salaries, every executive (including former ones) except the viewer.
      *
      * @return int[]
      */
@@ -73,17 +91,20 @@ class PayrollAccess
         }
         self::$hiddenFor = $me;
 
+        $test = self::testUserIds();
         if (self::canSeeExecutives()) {
-            return self::$hidden = [];
+            return self::$hidden = $test;
         }
 
-        return self::$hidden = User::withTrashed()
+        $executives = User::withTrashed()
             ->where('user_role', 3)
             ->where('employee_type', 'Executive')
             ->where('id', '!=', $me)
             ->pluck('id')
             ->map(fn ($v) => (int) $v)
             ->all();
+
+        return self::$hidden = array_values(array_unique(array_merge($test, $executives)));
     }
 
     public static function isHidden($userId): bool
@@ -108,12 +129,18 @@ class PayrollAccess
         }
         $me = (int) (self::viewer()->id ?? 0);
 
-        return $query->whereNotIn($query->getModel()->getTable() . '.user_id', $hidden)
-            ->where(function ($w) use ($me) {
+        $query->whereNotIn($query->getModel()->getTable() . '.user_id', $hidden);
+
+        // The "Executive" title clause is only for viewers who may not see executive salaries (admins and the accountant may).
+        if (self::restricted()) {
+            $query->where(function ($w) use ($me) {
                 $w->whereNull('payslips.designation')
                     ->orWhere('payslips.designation', '!=', 'Executive')
                     ->orWhere('payslips.user_id', $me);
             });
+        }
+
+        return $query;
     }
 
     /** Is this loaded slip one the viewer may not see? */
@@ -126,7 +153,7 @@ class PayrollAccess
             return true;
         }
 
-        return $slip->designation === 'Executive' && (int) $slip->user_id !== (int) (self::viewer()->id ?? 0);
+        return self::restricted() && $slip->designation === 'Executive' && (int) $slip->user_id !== (int) (self::viewer()->id ?? 0);
     }
 
     /**
@@ -140,7 +167,31 @@ class PayrollAccess
         if (!self::hiddenUserIds()) {
             return;
         }
+
+        // Someone who may see everything only needs the runs that actually hold a test account's payslip corrected
+        // (a run generated before the exclusion existed); a restricted viewer gets every run recomputed.
+        $execRestricted = self::restricted();
+        $affected = null;
+        if (!$execRestricted) {
+            $ids = collect($runs)->pluck('id')->all();
+            if (!$ids) {
+                return;
+            }
+            $affected = Payslip::withoutGlobalScope('real_people')
+                ->whereIn('payroll_run_id', $ids)
+                ->whereIn('user_id', self::testUserIds())
+                ->distinct()
+                ->pluck('payroll_run_id')
+                ->flip();
+            if ($affected->isEmpty()) {
+                return;
+            }
+        }
+
         foreach ($runs as $run) {
+            if ($affected !== null && !$affected->has($run->id)) {
+                continue;
+            }
             $slips = self::visibleSlips(Payslip::query())->where('payroll_run_id', $run->id)->get(['status', 'currency', 'gross_amount', 'total_deductions', 'net_amount']);
             $counted = $slips->whereNotIn('status', ['Skipped']);
             $base = $counted->filter(fn ($s) => ($s->currency ?: 'PKR') === ($run->currency ?: 'PKR'));
@@ -167,7 +218,9 @@ class PayrollAccess
                 ];
             }
             $run->setAttribute('other_currencies', $other);
-            $run->setAttribute('restricted', true);
+            if ($execRestricted) {
+                $run->setAttribute('restricted', true);
+            }
         }
     }
 

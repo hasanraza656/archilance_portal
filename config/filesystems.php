@@ -15,6 +15,10 @@ return [
 
     'default' => env('FILESYSTEM_DISK', 'local'),
 
+    // Where new tracker screenshots go: 'onedrive' (default; falls back to the public folder if an upload fails)
+    // or 'local' (always the public folder, skips OneDrive completely).
+    'screenshot_store' => env('SCREENSHOT_STORE', 'onedrive'),
+
     /*
     |--------------------------------------------------------------------------
     | Filesystem Disks

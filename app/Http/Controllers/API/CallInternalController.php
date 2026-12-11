@@ -4,7 +4,9 @@ namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
 use App\Models\Call;
+use App\Models\CallGuest;
 use App\Models\CallParticipant;
+use App\Services\CallRecordings;
 use App\Services\CallSignal;
 use App\Services\LiveKit;
 use App\Services\OneDriveService;
@@ -43,6 +45,8 @@ class CallInternalController extends Controller
             if (is_numeric($identity)) {
                 CallParticipant::where('call_id', $call->id)->where('user_id', (int) $identity)->where('status', 'joined')
                     ->update(['status' => 'left', 'left_at' => now()]);
+            } elseif (Call::hasGuestsTable() && ($gid = CallGuest::idFromIdentity($identity)) !== null) {
+                CallGuest::where('call_id', $call->id)->where('id', $gid)->where('status', 'joined')->update(['status' => 'left', 'left_at' => now()]);
             }
         } elseif ($event === 'participant_joined') {
             $identity = $request->json('participant.identity');
@@ -50,17 +54,37 @@ class CallInternalController extends Controller
                 CallParticipant::where('call_id', $call->id)->where('user_id', (int) $identity)->where('status', '!=', 'joined')
                     ->update(['status' => 'joined', 'left_at' => null]);
             }
-        } elseif ($event === 'room_finished' && !$call->isEnded()) {
-            $updates = ['status' => 'ended', 'ended_at' => now()];
-            if ($call->recording_state === 'recording') {
-                $updates['recording_state'] = 'processing';
+        } elseif ($event === 'room_finished' && !$call->isEnded() && !$call->isCancelled()) {
+            // A scheduled meeting whose room emptied before its time (somebody tested it early), with nothing recorded yet,
+            // is not over: it goes back to "scheduled" so the people invited can still join at the right time.
+            $scheduledEnd = $call->scheduledEnd();
+            if ($call->isMeeting() && $scheduledEnd && now()->lt($scheduledEnd) && $call->recording_state === 'none') {
+                $call->update(['status' => 'scheduled']);
+            } else {
+                $updates = ['status' => 'ended', 'ended_at' => now()];
+                if ($call->recording_state === 'recording') {
+                    $updates['recording_state'] = 'processing';
+                }
+                $call->update($updates);
+                CallSignal::cancel($call->code, 'ended');
             }
-            $call->update($updates);
             CallParticipant::where('call_id', $call->id)->where('status', 'joined')->update(['status' => 'left', 'left_at' => now()]);
-            CallSignal::cancel($call->code, 'ended');
+            if (Call::hasGuestsTable()) {
+                CallGuest::where('call_id', $call->id)->where('status', 'joined')->update(['status' => 'left', 'left_at' => now()]);
+            }
         }
 
         return response('ok');
+    }
+
+    /** POST /api/internal/calls/recording/plan - "keep it here (vps) or upload it to OneDrive?" */
+    public function plan(Request $request)
+    {
+        if (!$this->recorderAllowed($request)) {
+            return response()->json(['message' => 'Unauthorized'], 401);
+        }
+
+        return response()->json(['store' => CallRecordings::store(), 'retention_days' => CallRecordings::retentionDays()]);
     }
 
     /** POST /api/internal/calls/recording/upload-session - the recorder asks where to put a finished meeting. */
@@ -100,6 +124,10 @@ class CallInternalController extends Controller
         if (!$this->recorderAllowed($request)) {
             return response()->json(['message' => 'Unauthorized'], 401);
         }
+        // The recording stays on the call server ("vps"): the recorder says which files it kept.
+        if ($request->input('store') === 'vps') {
+            return $this->completeOnServer($request);
+        }
         $data = $request->validate([
             'code' => 'required|string|max:24',
             'path' => 'required|string|max:500',
@@ -133,6 +161,43 @@ class CallInternalController extends Controller
         }
 
         return response()->json(['ok' => true]);
+    }
+
+    /** The recording is kept on the call server. Stores where it is and when it will be removed. */
+    private function completeOnServer(Request $request)
+    {
+        $data = $request->validate([
+            'code' => 'required|string|max:24',
+            'file' => 'required|string|max:160',
+            'thumb_file' => 'nullable|string|max:160',
+            'size' => 'required|integer|min:1',
+            'seconds' => 'nullable|integer|min:0',
+        ]);
+        if (!CallRecordings::validFile($data['file']) || (!empty($data['thumb_file']) && !CallRecordings::validFile($data['thumb_file']))) {
+            return response()->json(['message' => 'Bad file name'], 422);
+        }
+        $call = Call::where('code', $data['code'])->first();
+        if (!$call) {
+            return response()->json(['message' => 'Unknown call'], 404);
+        }
+        if ($call->recording_state === 'deleted') {
+            // the meeting was deleted while the video was being prepared: tell the recorder to throw it away
+            return response()->json(['ok' => true, 'discarded' => true]);
+        }
+        $update = [
+            'recording_state' => 'ready',
+            'recording_store' => 'vps',
+            'recording_path' => $data['file'],
+            'recording_size' => $data['size'],
+            'recording_seconds' => $data['seconds'] ?? null,
+            'recording_expires_at' => now()->addDays(CallRecordings::retentionDays()),
+        ];
+        if (Schema::hasColumn('calls', 'recording_thumb')) {
+            $update['recording_thumb'] = $data['thumb_file'] ?? null;
+        }
+        $call->update($update);
+
+        return response()->json(['ok' => true, 'expires_at' => $call->fresh()->recording_expires_at?->toIso8601String()]);
     }
 
     /** Keeps the picture next to the video in OneDrive (same name, .jpg). Never throws. */

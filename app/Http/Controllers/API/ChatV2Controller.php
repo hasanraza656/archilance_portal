@@ -38,7 +38,12 @@ class ChatV2Controller extends Controller
     /** GET /api/chat/v2/status - lets the front end pick the new or the old chat screen. */
     public function status()
     {
-        return response()->json(['supported' => ChatSchema::ready(), 'video' => ChatSchema::ready() && ChatSchema::video()]);
+        return response()->json([
+            'supported' => ChatSchema::ready(),
+            'video' => ChatSchema::ready() && ChatSchema::video(),
+            // true once a message sent twice by a retry is stored only once (the mobile app's offline outbox relies on it)
+            'idempotent' => ChatSchema::ready() && ChatSchema::idempotent(),
+        ]);
     }
 
     /* ----------------------------------------------------------------------------------------------
@@ -215,6 +220,7 @@ class ChatV2Controller extends Controller
             'id' => 'required|integer',
             'before_id' => 'nullable|integer',
             'around_id' => 'nullable|integer',
+            'after_id' => 'nullable|integer',
             'limit' => 'nullable|integer|min:1|max:100',
         ]);
         $limit = (int) ($data['limit'] ?? self::PAGE);
@@ -237,6 +243,19 @@ class ChatV2Controller extends Controller
                 $q->where(fn ($w) => $w->where('sender_id', $me->id)->where('receiver_id', $other->id))
                     ->orWhere(fn ($w) => $w->where('sender_id', $other->id)->where('receiver_id', $me->id));
             });
+        }
+
+        if (!empty($data['after_id'])) {
+            // Only what is newer than the last message the phone already has (a light, fast refresh).
+            $rows = $query->where('id', '>', (int) $data['after_id'])->orderBy('id')->limit(100)->get();
+
+            return response()->json([
+                'supported' => true,
+                'messages' => ChatCore::presentMessages($rows, $me->id, $group),
+                'has_more' => false,
+                'oldest_id' => $rows->isNotEmpty() ? (int) $rows->first()->id : null,
+                'after' => true,
+            ]);
         }
 
         if (!empty($data['around_id'])) {
@@ -409,6 +428,15 @@ class ChatV2Controller extends Controller
             }
         }
 
+        // The same message sent twice (a retry after the answer got lost) is stored once: hand back the first one.
+        $clientId = ChatSchema::idempotent() && !empty($data['client_id']) ? (string) $data['client_id'] : null;
+        if ($clientId) {
+            $dup = Chat::withTrashed()->where('sender_id', $me->id)->where('client_id', $clientId)->first();
+            if ($dup) {
+                return $this->duplicateReply($dup, $me, $group, $clientId);
+            }
+        }
+
         // A reply inside a thread always hangs off the TOP message, wherever in the thread it was written.
         $threadRoot = null;
         if (!empty($data['thread_root_id'])) {
@@ -450,7 +478,8 @@ class ChatV2Controller extends Controller
             }
         }
 
-        $chat = DB::transaction(function () use ($me, $group, $receiver, $text, $threadRoot, $replyTo, $uploads, $forwards) {
+        try {
+            $chat = DB::transaction(function () use ($me, $group, $receiver, $text, $threadRoot, $replyTo, $uploads, $forwards, $clientId) {
             $chat = Chat::create([
                 'sender_id' => $me->id,
                 'receiver_id' => $receiver?->id,
@@ -458,7 +487,7 @@ class ChatV2Controller extends Controller
                 'message' => $text !== '' ? $text : null,
                 'reply_to' => $replyTo?->id ?? ($threadRoot?->id),
                 'thread_root_id' => $threadRoot?->id,
-            ]);
+            ] + ($clientId ? ['client_id' => $clientId] : []));
 
             foreach ($uploads as [$u, $thumb, $a]) {
                 ChatAttachment::create([
@@ -499,7 +528,16 @@ class ChatV2Controller extends Controller
             }
 
             return $chat;
-        });
+            });
+        } catch (\Illuminate\Database\QueryException $e) {
+            // Two identical sends raced each other: the unique index let only one in. Answer with the winner.
+            $dup = $clientId ? Chat::withTrashed()->where('sender_id', $me->id)->where('client_id', $clientId)->first() : null;
+            if (!$dup) {
+                throw $e;
+            }
+
+            return $this->duplicateReply($dup, $me, $group, $clientId);
+        }
 
         // Sending counts as reading everything above it in a group.
         if ($group) {
@@ -507,9 +545,22 @@ class ChatV2Controller extends Controller
         }
 
         $presented = ChatCore::presentMessages(collect([$chat->fresh()]), $me->id, $group)[0];
-        $this->notify($fcm, $me, $chat, $presented, $group, $receiver, array_map('intval', $data['mentions'] ?? []));
+        // The push notifications go out AFTER the answer has been sent: each one is a call to Google (one per person in
+        // a group), and the sender must not wait for them. notify() never throws.
+        $mentionIds = array_map('intval', $data['mentions'] ?? []);
+        app()->terminating(function () use ($fcm, $me, $chat, $presented, $group, $receiver, $mentionIds) {
+            $this->notify($fcm, $me, $chat, $presented, $group, $receiver, $mentionIds);
+        });
 
         return response()->json(['message' => 'Sent.', 'chat' => $presented, 'client_id' => $data['client_id'] ?? null]);
+    }
+
+    /** The answer to a send that was already stored (same sender + client_id): the first message, nothing new is created or notified. */
+    private function duplicateReply(Chat $dup, User $me, ?ChatGroup $group, string $clientId)
+    {
+        $chat = $dup->trashed() ? null : ChatCore::presentMessages(collect([$dup]), $me->id, $group)[0];
+
+        return response()->json(['message' => 'Sent.', 'chat' => $chat, 'client_id' => $clientId, 'duplicate' => true]);
     }
 
     /** POST /api/chat/v2/messages/{id}/edit */

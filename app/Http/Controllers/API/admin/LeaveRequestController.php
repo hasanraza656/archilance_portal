@@ -87,10 +87,23 @@ class LeaveRequestController extends Controller
         });
     }
 
+    /** Leave of admin-only people (the HR team lead) never reaches anyone but an admin. */
+    private function hideAdminOnly($query): void
+    {
+        $hidden = \App\Services\LeavePrivacy::hiddenFromViewer();
+        if ($hidden) {
+            $query->whereNotIn('user_id', $hidden);
+        }
+    }
+
     /** 404 on by-id access outside the viewer's reporting line — same as a
      *  request that does not exist, so nothing about it leaks. */
     private function assertVisible(LeaveRequest $leave): void
     {
+        if (in_array((int) $leave->user_id, \App\Services\LeavePrivacy::hiddenFromViewer(), true)) {
+            abort(404);
+        }
+
         if ($this->viewerIsAdminOrExecutive()) {
             return;
         }
@@ -132,6 +145,7 @@ class LeaveRequestController extends Controller
         }
 
         $this->applyPeerVisibility($query);
+        $this->hideAdminOnly($query);
 
         // ── Optional filters (all opt-in; absent = no filtering, so existing
         //    clients keep getting exactly what they get today) ──────────────
@@ -377,6 +391,10 @@ class LeaveRequestController extends Controller
         ]);
 
         $employee = User::findOrFail($request->user_id);
+
+        if (in_array((int) $employee->id, \App\Services\LeavePrivacy::hiddenFromViewer(), true)) {
+            abort(404);
+        }
 
         // Same reporting-line rule the rest of this controller enforces.
         if (!$this->viewerIsAdminOrExecutive()

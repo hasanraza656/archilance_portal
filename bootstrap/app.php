@@ -24,6 +24,8 @@ return Application::configure(basePath: dirname(__DIR__))
             'role' => \App\Http\Middleware\RoleMiddleware::class,
             'employeeType' => \App\Http\Middleware\EmployeeTypeMiddleware::class,
             'associateHr' => \App\Http\Middleware\AssociateHrLimits::class,
+            'archilens.enabled' => \App\Http\Middleware\ArchilensEnabled::class,
+            'archilens.auth' => \App\Http\Middleware\ArchilensAuth::class,
             'auth' => \Illuminate\Auth\Middleware\Authenticate::class,
             'auth:sanctum' => \Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class,
         ]);

@@ -126,27 +126,46 @@ class ScreenshotController extends Controller
 
             $screenshot = new Screenshot();
 
+            // OneDrive is the normal home, but when it is switched off (SCREENSHOT_STORE=local) or it fails
+            // (account/subscription problem, expired token, outage) the picture is kept in our own public folder
+            // instead of being lost: storage/app/public/uploads/screenshots. The /onedrive-image route and every
+            // reader find it there, so nothing else needs to know.
+            if ($useOneDrive && config('filesystems.screenshot_store', 'onedrive') === 'local') {
+                $useOneDrive = false;
+            }
+
+            $stored = false;
+
             if ($useOneDrive) {
-                $ext = $file->getClientOriginalExtension() ?: 'jpg';
-                $basePath = 'screenshots/' . $userId . '/' . uniqid() . '.' . $ext;
+                try {
+                    $ext = $file->getClientOriginalExtension() ?: 'jpg';
+                    $basePath = 'screenshots/' . $userId . '/' . uniqid() . '.' . $ext;
 
-                app(OneDriveService::class)->upload($basePath, file_get_contents($file->getRealPath()));
+                    app(OneDriveService::class)->upload($basePath, file_get_contents($file->getRealPath()));
 
-                $screenshot->screenshot_file = $basePath;
+                    $screenshot->screenshot_file = $basePath;
 
-                if ($shouldBlur) {
-                    $manager = new ImageManager(new Driver());
-                    $image = $manager->read($file->getRealPath());
-                    $image->blur(85);
+                    if ($shouldBlur) {
+                        $manager = new ImageManager(new Driver());
+                        $image = $manager->read($file->getRealPath());
+                        $image->blur(85);
 
-                    $blurPath = 'screenshots/' . $userId . '/blur_' . uniqid() . '.' . $ext;
-                    app(OneDriveService::class)->upload($blurPath, (string) $image->encode());
+                        $blurPath = 'screenshots/' . $userId . '/blur_' . uniqid() . '.' . $ext;
+                        app(OneDriveService::class)->upload($blurPath, (string) $image->encode());
 
-                    $screenshot->emp_screenshot_file = $blurPath;
-                } else {
-                    $screenshot->emp_screenshot_file = $basePath;
+                        $screenshot->emp_screenshot_file = $blurPath;
+                    } else {
+                        $screenshot->emp_screenshot_file = $basePath;
+                    }
+
+                    $stored = true;
+                } catch (\Throwable $e) {
+                    \Log::warning('Screenshot upload to OneDrive failed, keeping it in the local public folder', ['user_id' => $userId, 'error' => $e->getMessage()]);
+                    $screenshot = new Screenshot();
                 }
-            } else {
+            }
+
+            if (!$stored) {
                 // store original image
                 $path = $file->store('uploads/screenshots', 'public');
 

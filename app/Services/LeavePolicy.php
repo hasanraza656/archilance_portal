@@ -113,6 +113,7 @@ class LeavePolicy
     public const CASUAL_PROBATION_MAX     = 3;
     public const ANNUAL_NOTICE_DAYS       = 7;
     public const ANNUAL_SPLIT_GAP_DAYS    = 7;
+    public const ANNUAL_RENEWAL_WAIT_MONTHS = 4; // Annual Leave Renewal & Waiting Period (Nov 2026)
 
     public const BIM_TEAM            = 'BIM Team';
     public const GBB_TEAM            = 'GBB Team'; // same entitlements as BIM (Additional pool, 18 Casual)
@@ -382,6 +383,33 @@ class LeavePolicy
         ];
     }
 
+    /**
+     * Annual Leave Renewal & Waiting Period: once the Annual quota has been
+     * RENEWED for a new leave year, the renewed quota cannot be used until 4
+     * months after the renewal date (the start of that leave year).
+     *
+     * Returns the first day Annual Leave of the leave year containing $reference
+     * may be taken, or null when no waiting applies. The very first leave year
+     * (starting on the joining date) is the initial grant, not a renewal — it is
+     * governed by the probation rule instead — so it returns null.
+     */
+    public function annualEligibleFrom(?Carbon $reference = null): ?Carbon
+    {
+        [$cycleStart] = $this->cycleFor($reference);
+
+        if ($this->user->joining_date) {
+            try {
+                if ($cycleStart->lte(Carbon::parse($this->user->joining_date)->startOfDay())) {
+                    return null;
+                }
+            } catch (\Throwable $e) {
+                // unreadable joining date: cycleFor() already used the static window, treat it as a renewal
+            }
+        }
+
+        return $cycleStart->copy()->addMonthsNoOverflow(self::ANNUAL_RENEWAL_WAIT_MONTHS)->startOfDay();
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Balances
     // ─────────────────────────────────────────────────────────────────────────
@@ -561,6 +589,10 @@ class LeavePolicy
                 $available = false;
                 $note      = 'Available once your probation period is complete'
                     . ($probationEnd ? ' on ' . $probationEnd->toDateString() : '') . '.';
+            } elseif ($type === self::ANNUAL && ($waitUntil = $this->annualEligibleFrom($reference)) && $reference->copy()->startOfDay()->lt($waitUntil)) {
+                $available = false;
+                $note      = 'Your Annual Leave quota renewed on ' . $cycleStart->toDateString() . '. It can be used from '
+                    . $waitUntil->toDateString() . ', after the ' . self::ANNUAL_RENEWAL_WAIT_MONTHS . '-month waiting period.';
             } elseif ($type === self::CASUAL && $onProbation) {
                 $note = 'During probation a maximum of ' . self::CASUAL_PROBATION_MAX
                     . ' casual days may be used (' . $this->casualUsedDuringProbation() . ' used so far).';
@@ -588,6 +620,10 @@ class LeavePolicy
 
             // Additive, maternity-only: lets a client show the paid/unpaid split
             // without hard-coding the numbers. No pay logic is applied anywhere.
+            if ($type === self::ANNUAL && !$excluded) {
+                $entitlement['eligible_from'] = $this->annualEligibleFrom($reference)?->toDateString();
+            }
+
             if ($type === self::MATERNITY) {
                 $entitlement['paid_days']   = self::MATERNITY_PAID_DAYS;
                 $entitlement['unpaid_days'] = max(0, self::MATERNITY_DAYS - self::MATERNITY_PAID_DAYS);
@@ -613,6 +649,7 @@ class LeavePolicy
                 'casual_probation_max'    => self::CASUAL_PROBATION_MAX,
                 'annual_notice_days'      => self::ANNUAL_NOTICE_DAYS,
                 'annual_split_gap_days'   => self::ANNUAL_SPLIT_GAP_DAYS,
+                'annual_renewal_wait_months' => self::ANNUAL_RENEWAL_WAIT_MONTHS,
                 'annual_counts_weekends'  => true,
                 'marriage_once_per_employment' => true,
             ],
@@ -666,6 +703,16 @@ class LeavePolicy
 
             return 'Annual Leave cannot be taken during your probation period'
                 . ($probationEnd ? ', which ends on ' . $probationEnd->toDateString() : '') . '.';
+        }
+
+        // Renewal waiting period: the renewed quota opens 4 months after the leave year renews.
+        $eligibleFrom = $this->annualEligibleFrom($start);
+        if ($eligibleFrom && $start->lt($eligibleFrom)) {
+            [$renewedOn] = $this->cycleFor($start);
+
+            return 'Annual Leave cannot be taken within ' . self::ANNUAL_RENEWAL_WAIT_MONTHS
+                . ' months of your quota renewal. Your Annual Leave renewed on ' . $renewedOn->toDateString()
+                . ', so it can be used from ' . $eligibleFrom->toDateString() . '.';
         }
 
         $notice = $this->noticeDaysFor($start);

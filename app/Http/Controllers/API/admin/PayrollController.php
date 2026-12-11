@@ -84,6 +84,10 @@ class PayrollController extends Controller
             $profile = $profiles->get($slip->user_id);
             $slip->setAttribute('payment_account', $profile->payment_reference ?? null);
             $slip->setAttribute('is_provider', PayrollPayee::isVirtual($slip->user_id));
+            // Part-month payslips: the original salary, and the days not worked as a deduction (see Payslip::originalBasic).
+            $full = $slip->originalBasic($profile ? (float) $profile->monthly_salary : null);
+            $slip->setAttribute('full_basic', $full);
+            $slip->setAttribute('proration_deduction', max(0, round($full - (float) $slip->basic_salary, 2)));
             if (empty($slip->payout_route)) {
                 $slip->setAttribute('payout_route', $profile->payout_route ?? 'payoneer');
             }
@@ -339,6 +343,31 @@ class PayrollController extends Controller
             $profiles = SalaryProfile::payable()->get()->keyBy('user_id');
             $have = $run->payslips()->pluck('user_id')->flip();
 
+            // A salary put On Hold is not paid through payroll (and comes back when it is Active again).
+            $slipUsers = $run->payslips()->pluck('user_id')->unique();
+            $heldUsers = SalaryProfile::whereIn('user_id', $slipUsers)->where('status', '!=', 'Active')->pluck('user_id');
+            $wasHeld = PayrollSchema::has('payslips', 'status_reason')
+                ? $run->payslips()->where('status', 'Skipped')->where('status_reason', PayrollGenerator::HOLD_REASON)->pluck('user_id')
+                : collect();
+            foreach ($heldUsers->merge($wasHeld)->unique() as $uid) {
+                $refreshed += $generator->syncHoldState((int) $uid, Auth::id());
+            }
+
+            // The name, email, title, team and joining date printed on an UNPAID payslip follow the person's record. (A payslip
+            // keeps its own copy so a paid one never changes; an unpaid one in an open run should not go stale.)
+            foreach ($run->payslips()->where('status', '!=', 'Paid')->get() as $slip) {
+                if (PayrollPayee::isVirtual($slip->user_id)) {
+                    continue;
+                }
+                $who = User::withTrashed()->find($slip->user_id);
+                if (!$who) {
+                    continue;
+                }
+                if ($generator->refreshDetails($slip, $who, Auth::id())) {
+                    $refreshed++;
+                }
+            }
+
             if ($addMissing) {
                 $users = $generator->staffFor($profiles->keys()->all(), $month)
                     ->union($generator->activePayees($profiles->keys()->all())->all());
@@ -379,11 +408,20 @@ class PayrollController extends Controller
 
             // Bring unpaid slips up to date: people who have since left are paid only for the days they worked, approved
             // unpaid leave is deducted, and the "why this amount" notes are rewritten.
-            foreach ($run->payslips()->whereIn('status', self::AWAITING)->get() as $slip) {
+            foreach ($run->payslips()->whereIn('status', array_merge(self::AWAITING, ['Skipped']))->get() as $slip) {
                 if (PayrollPayee::isVirtual($slip->user_id)) {
                     continue;
                 }
                 $who = User::withTrashed()->find($slip->user_id);
+                // Left out only because of old dates, and the dates now allow pay: bring it back first.
+                if ($slip->status === 'Skipped') {
+                    if (!$who || !$generator->reinstateDateSkipped($slip, $who, $profiles->get($slip->user_id) ?? SalaryProfile::where('user_id', $slip->user_id)->first(), $month)) {
+                        continue;
+                    }
+                    $refreshed++;
+                    PayrollAudit::log('payslip.updated_from_records', $run->id, $slip->id, $slip->user_id, null, null, (float) $slip->net_amount, 'Dates changed: back in payroll');
+                    $slip = $slip->fresh();
+                }
                 $before = (float) $slip->net_amount;
                 if ($who && $generator->refreshSlip($slip, $who, $profiles->get($slip->user_id) ?? SalaryProfile::where('user_id', $slip->user_id)->first(), $month, Auth::id())) {
                     $slip = $slip->fresh();

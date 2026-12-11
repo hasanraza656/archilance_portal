@@ -31,8 +31,28 @@ return [
     // Shared secret the recorder agent on the call server sends when it asks for an upload link.
     'recorder_secret' => env('CALLS_RECORDER_SECRET'),
 
-    // Where recordings are stored in OneDrive.
+    // Where recordings are stored in OneDrive (only used when CALLS_RECORDING_STORE=onedrive, and for older recordings).
     'onedrive_folder' => env('CALLS_ONEDRIVE_FOLDER', 'Archilance/Meetings'),
+
+    // Where NEW recordings are kept. "vps" (default): on the call server itself for a limited time, played and downloaded
+    // straight from there through short-lived signed links. "onedrive": the earlier behaviour.
+    'recording' => [
+        'store' => env('CALLS_RECORDING_STORE', 'vps'),
+        'retention_days' => (int) env('CALLS_RECORDING_DAYS', 30),
+        // Public address of the recordings on the call server (nginx forwards /rec/ to the recorder agent). Defaults to
+        // https://<call server host>/rec
+        'base_url' => env('CALLS_RECORDING_URL'),
+        // Signs the links and authorises deleting a file. Defaults to the recorder secret.
+        'secret' => env('CALLS_RECORDING_SECRET'),
+        'link_minutes' => (int) env('CALLS_RECORDING_LINK_MINUTES', 120),
+    ],
+
+    // People without an Archilance account may join a meeting link by giving a name. CALLS_GUESTS=false turns it off.
+    'guests' => [
+        'enabled' => filter_var(env('CALLS_GUESTS', true), FILTER_VALIDATE_BOOLEAN),
+        // a scheduled meeting opens for everyone this many minutes before it starts (the host can always enter)
+        'open_before_min' => (int) env('CALLS_OPEN_BEFORE_MIN', 15),
+    ],
 
     // Public address of the portal (the app is served from the site root); the tracker and the emails open links here.
     'portal_url' => env('CALLS_PORTAL_URL', 'https://archilance.org'),

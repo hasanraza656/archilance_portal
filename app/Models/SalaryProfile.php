@@ -13,6 +13,17 @@ class SalaryProfile extends Model
 {
     protected $guarded = [];
 
+    /** Test accounts (see PayrollAccess::testUserIds) never exist as far as payroll is concerned. */
+    protected static function booted(): void
+    {
+        static::addGlobalScope('real_people', function ($query) {
+            $ids = \App\Support\PayrollAccess::testUserIds();
+            if ($ids) {
+                $query->whereNotIn($query->getModel()->getTable() . '.user_id', $ids);
+            }
+        });
+    }
+
     protected $casts = [
         'monthly_salary' => 'decimal:2',
         'effective_from' => 'date:Y-m-d',

@@ -7,6 +7,7 @@ use App\Models\LeaveRequest;
 use App\Models\WorkSession;
 use App\Traits\CalculatesIdleTime;
 use Carbon\Carbon;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 
@@ -20,21 +21,51 @@ use Illuminate\Support\Facades\DB;
  *
  * Always scoped to the signed-in user (no id parameter), so unlike the
  * work-diary average endpoint there is nothing to guard against.
+ *
+ * TIME ZONE: sessions are stored in the server's zone (config app.timezone, Karachi), but a
+ * person's "today" and "this week (Mon-Sun)" are THEIR local ones. The tracker therefore sends
+ * `?tz=<IANA name>` (e.g. America/New_York) and days / the week boundary / "still running today"
+ * are worked out in that zone. Without `tz` (older tracker builds) everything is exactly as
+ * before, in the server's zone. Worked seconds are plain instants, so they are unaffected.
  */
 class WorkPulseController extends Controller
 {
     use CalculatesIdleTime;
 
-    public function show()
+    /** The zone the person asked for (a valid IANA name), else the server's zone. */
+    private function requestedTimezone(Request $request): string
+    {
+        $tz = trim((string) $request->query('tz', ''));
+        if ($tz !== '' && strlen($tz) <= 64 && preg_match('/^[A-Za-z0-9_\/+\-]+$/', $tz)) {
+            try {
+                new \DateTimeZone($tz);
+
+                return $tz;
+            } catch (\Throwable $e) {
+                // unknown zone: fall through to the server's
+            }
+        }
+
+        return config('app.timezone');
+    }
+
+    public function show(Request $request)
     {
         $user = Auth::user();
+        $tz = $this->requestedTimezone($request);
 
-        $today = Carbon::today();
+        // "Today" and the Monday-Sunday week in the person's own zone.
+        $today = Carbon::now($tz)->startOfDay();
         $weekStart = $today->copy()->startOfWeek(Carbon::MONDAY);
         $lastWeekStart = $weekStart->copy()->subWeek();
 
+        // Sessions are dated in the server's zone, which can be a day either side of the person's
+        // date, so look one day wider and let the per-day bucket below decide.
         $sessions = WorkSession::where('user_id', $user->id)
-            ->whereBetween('start_date', [$lastWeekStart->toDateString(), $today->toDateString()])
+            ->whereBetween('start_date', [
+                $lastWeekStart->copy()->subDay()->toDateString(),
+                $today->copy()->addDay()->toDateString(),
+            ])
             ->get(['id', 'start_date', 'start_time', 'end_date', 'end_time', 'type']);
 
         $adjustments = $sessions->isEmpty()
@@ -61,10 +92,13 @@ class WorkPulseController extends Controller
                 continue;
             }
 
+            // The day this session belongs to, as the PERSON sees it (the stored start is server time).
+            $localDay = $start->copy()->setTimezone($tz)->toDateString();
+
             if (empty($session->end_time)) {
                 // Still running only counts if it started today; an old unclosed
                 // session would otherwise inflate a past day with days of "work".
-                if ($start->toDateString() !== $today->toDateString()) {
+                if ($localDay !== $today->toDateString()) {
                     continue;
                 }
                 $end = $now;
@@ -76,19 +110,32 @@ class WorkPulseController extends Controller
                 }
             }
 
-            $day = $start->toDateString();
-            if (!array_key_exists($day, $perDay)) {
-                continue;
-            }
+            // A session that runs past the person's midnight is split there, so each day shows its own hours
+            // (a 23:30-00:30 shift is 30 minutes yesterday and 30 minutes today, not 60 on the first day).
+            $endLocal = $end->copy()->setTimezone($tz);
+            $cursor = $start->copy()->setTimezone($tz)->startOfDay();
+            for ($guard = 0; $cursor->lte($endLocal) && $guard < 8; $guard++, $cursor->addDay()) {
+                $day = $cursor->toDateString();
+                if (!array_key_exists($day, $perDay)) {
+                    continue;
+                }
+                $segStart = $start->gt($cursor) ? $start->copy() : $cursor->copy()->setTimezone($start->getTimezone());
+                $dayEnd = $cursor->copy()->addDay();
+                $segEnd = $end->lt($dayEnd) ? $end->copy() : $dayEnd->copy()->setTimezone($end->getTimezone());
+                if ($segEnd->lte($segStart)) {
+                    continue;
+                }
 
-            $seconds = $this->sessionWorkedSeconds($adjustments->get($session->id, collect()), $start, $end);
-            $perDay[$day] += $seconds;
-            if ($session->type === 'Manual') {
-                $manualPerDay[$day] += $seconds; // already inside worked_seconds; sent separately so the tracker can split it
+                $seconds = $this->sessionWorkedSeconds($adjustments->get($session->id, collect()), $segStart, $segEnd);
+                $perDay[$day] += $seconds;
+                if ($session->type === 'Manual') {
+                    $manualPerDay[$day] += $seconds; // already inside worked_seconds; sent separately so the tracker can split it
+                }
             }
         }
 
         return response()->json([
+            'timezone' => $tz,
             'today' => $today->toDateString(),
             'weekday' => (int) $today->dayOfWeekIso, // 1 = Monday … 7 = Sunday
             'week_start' => $weekStart->toDateString(),
@@ -119,7 +166,10 @@ class WorkPulseController extends Controller
             }
 
             for (; $cursor->lte($last); $cursor->addDay()) {
-                if ($cursor->lt($from) || $cursor->gt($to) || $cursor->isWeekend()) {
+                // Compare calendar dates, not instants: $from/$to are midnight in the person's zone,
+                // the leave dates are plain dates.
+                $date = $cursor->toDateString();
+                if ($date < $from->toDateString() || $date > $to->toDateString() || $cursor->isWeekend()) {
                     continue;
                 }
                 $dates[$cursor->toDateString()] = true;

@@ -9,6 +9,7 @@ use App\Services\Mcp\Tools\LeaveTools;
 use App\Services\Mcp\Tools\PayrollTools;
 use App\Services\Mcp\Tools\PeopleTools;
 use App\Services\Mcp\Tools\ProjectTools;
+use App\Services\Mcp\Tools\ScreenshotTools;
 use App\Services\Mcp\Tools\TimeTools;
 
 /** Every tool the connector offers, in the order the AI sees them. */
@@ -28,6 +29,7 @@ final class Catalog
                 ProjectTools::all(),
                 PeopleTools::all(),
                 TimeTools::all(),
+                ScreenshotTools::all(),
                 LeaveTools::all(),
                 PayrollTools::all(),
                 ExperienceLetterTools::all(),

@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use App\Models\Screenshot;
 use App\Models\WorkSession;
+use App\Services\SessionTimeEdits;
 use Auth;
 use Carbon\Carbon;
 use Carbon\CarbonInterval;
@@ -312,9 +313,18 @@ class WorkSessionController extends Controller
         }
         // If no working hours defined, allow starting anytime.
 
+        // Late-start guard: a "start" the tracker queued while it was offline / crashing can reach the server hours
+        // later with its ORIGINAL click time, and every hour in between would then count as worked (nothing records
+        // idle time for a session nobody was running). A start claimed more than 30 minutes before the server heard
+        // about it is not trusted: the moment the server heard is used, and the claim is kept so an admin can restore it.
+        [$startDateTime, $claimedStart] = SessionTimeEdits::guardStart(
+            $startDateTime,
+            $this->hasClientUtc($request->input('start_utc')) ? Carbon::now() : $now
+        );
+
         // 2-4. Close any open session and create the new one ATOMICALLY, so two concurrent
         //      starts (or a start racing another request) can never leave two open sessions.
-        $newSession = DB::transaction(function () use ($userId, $request, $startDateTime) {
+        $newSession = DB::transaction(function () use ($userId, $request, $startDateTime, $claimedStart) {
             $openSession = WorkSession::where('user_id', $userId)
                 ->whereNull('end_time')
                 ->lockForUpdate()
@@ -346,6 +356,10 @@ class WorkSessionController extends Controller
             // Derive start_date from the same instant so date + time can never disagree.
             $session->start_date = $startDateTime->toDateString();
             $session->save();
+
+            if ($claimedStart) {
+                SessionTimeEdits::logGuard($session, $claimedStart);
+            }
 
             return $session;
         });
@@ -487,6 +501,18 @@ class WorkSessionController extends Controller
             // must never be extended again.
             if ($this->supportsAutoClose()) {
                 $openSession->auto_closed_at = null;
+            }
+        }
+
+        // A session never ends before it starts. This can only happen when the late-start guard moved the start up to
+        // the moment the server heard about it while the stop still carries the earlier real end time.
+        SessionTimeEdits::restoreIfProven($openSession);
+        $sessionStartAt = SessionTimeEdits::startOf($openSession);
+        if ($sessionStartAt) {
+            $endInstant = Carbon::parse($sessionEndDate . ' ' . $sessionEndTime->toTimeString());
+            if ($endInstant->lt($sessionStartAt)) {
+                $sessionEndTime = $sessionStartAt->copy();
+                $sessionEndDate = $sessionStartAt->toDateString();
             }
         }
 
@@ -785,11 +811,29 @@ class WorkSessionController extends Controller
             }
     
             DB::commit();
-    
+
+            // Has this person started a NEWER timer somewhere else (another computer)? Then this session was closed
+            // by that start and the app that is still sending heartbeats for it should stop and say so, instead of
+            // counting time that will never be recorded. Manual entries never count as "started elsewhere".
+            $superseded = false;
+            try {
+                if (!empty($session->end_time)) {
+                    $superseded = WorkSession::where('user_id', $session->user_id)
+                        ->where('id', '>', $session->id)
+                        ->where(function ($q) {
+                            $q->whereNull('type')->orWhere('type', '!=', 'Manual');
+                        })
+                        ->exists();
+                }
+            } catch (\Throwable $e) {
+                $superseded = false;
+            }
+
             return response()->json([
                 'status' => true,
                 'message' => 'Heartbeat processed successfully',
                 'data' => [
+                    'superseded' => $superseded,
                     'session_id' => $session->id,
                     'activity_logged' => !empty($request->activities),
                     'chunks_received' => count($request->activities ?? []),
