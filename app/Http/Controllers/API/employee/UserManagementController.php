@@ -251,6 +251,13 @@ class UserManagementController extends Controller
             });
         }
 
+        // Latest session per employee, for the same timer / sync status the admin list shows.
+        if ($roleId === 3) {
+            $query->with(['workSessions' => function ($q) {
+                $q->latest('id')->limit(1);
+            }]);
+        }
+
         // Optional employee_type filter — applied ON TOP of the visibility rules above, so a
         // non-Executive asking for ?employee_type=Manager correctly gets an empty list rather
         // than bypassing the restriction.
@@ -297,7 +304,19 @@ class UserManagementController extends Controller
         // per-session queries (the N+1 that made this list slow).
         if ($roleId === 3) {
             User::preloadWorkedTimes($users);
-            $users->each->append(['today_time', 'week_time']);
+            $users->each(function ($u) {
+                $session = $u->workSessions->first();
+                $running = $session && is_null($session->end_date) && is_null($session->end_time);
+
+                $u->timer_status = $running ? 'Online' : 'Offline';
+                $u->start_datetime = $running ? $session->start_date . ' ' . $session->start_time : null;
+                // 'live' or 'pending' (app quiet / offline, time not synced yet).
+                $u->sync_status = $running ? $session->syncStatus() : null;
+                $u->last_heartbeat = $running ? $session->last_heartbeat : null;
+
+                unset($u->workSessions);
+                $u->append(['today_time', 'week_time']);
+            });
         }
 
         if ($wantsPagination) {
