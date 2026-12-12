@@ -73,8 +73,14 @@ class WorkSessionController extends Controller
             foreach ($sessions as $session) {
                 $sessionStart = Carbon::parse($session->start_date . ' ' . $session->start_time);
 
-                if (is_null($session->end_time)) {
-                    $sessionEnd = now();
+                // A running session only counts up to the moment we have proof of: now() while the
+                // app is live, its last heartbeat once it has gone quiet (offline / closed).
+                $isRunning = is_null($session->end_time);
+                $session->sync_status = $session->syncStatus();
+                $session->confirmed_until = $isRunning ? $session->last_heartbeat : null;
+
+                if ($isRunning) {
+                    $sessionEnd = $session->confirmedEnd();
                     $session->total_time = 'Running';
                 } else {
                     $endDate = $session->end_date ?? $session->start_date;
@@ -122,13 +128,16 @@ class WorkSessionController extends Controller
                 // overlap (e.g. a real-time idle that overlaps a sleep-gap idle); summing each
                 // one independently would double-subtract the overlap and drive worked time
                 // negative. Union them so each real second of idle is counted exactly once.
+                // An idle that is still OPEN on a running session runs up to $sessionEnd, so the
+                // worked time stops while the diary says "idle". On a closed session an open row
+                // is a leftover and still counts as nothing (old reports stay unchanged).
                 $intervals = [];
                 foreach ($adjustments as $adj) {
-                    if (empty($adj->start_time) || empty($adj->end_time)) {
+                    if (empty($adj->start_time) || (empty($adj->end_time) && !$isRunning)) {
                         continue;
                     }
                     $s = Carbon::parse($adj->start_time);
-                    $e = Carbon::parse($adj->end_time);
+                    $e = empty($adj->end_time) ? $sessionEnd->copy() : Carbon::parse($adj->end_time);
                     if ($e->lte($s)) {
                         continue;
                     }

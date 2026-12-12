@@ -234,7 +234,7 @@ class ProjectController extends Controller
     
                 // Parse end time (handle running sessions and null end dates)
                 if (is_null($session->end_time)) {
-                    $sessionEnd = now();
+                    $sessionEnd = WorkSession::confirmedEndOf($session); // now() while live, last heartbeat once pending
                 } else {
                     $endDate = $session->end_date ?? $session->start_date;
                     $sessionEnd = Carbon::parse($endDate . ' ' . $session->end_time);
@@ -256,7 +256,7 @@ class ProjectController extends Controller
                 // Merge overlapping idle rows and clamp them to this session's own window,
                 // so the same minute can never be subtracted twice and idle can never
                 // exceed the session duration.
-                $adjustmentSeconds = $this->sessionIdleSeconds($adjustments, $sessionStart, $sessionEnd);
+                $adjustmentSeconds = $this->sessionIdleSeconds($adjustments, $sessionStart, $sessionEnd, is_null($session->end_time) ? $sessionEnd : null);
     
                 // Compute net worked time
                 $netSeconds = $sessionDuration - $adjustmentSeconds;

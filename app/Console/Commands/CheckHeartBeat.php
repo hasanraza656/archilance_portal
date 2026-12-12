@@ -108,6 +108,33 @@ class CheckHeartBeat extends Command
             }
 
             $session->save();
+
+            $this->closeOpenIdle($session->id, $end);
         }
+    }
+
+    /**
+     * Close the session's still-open idle rows at the same guessed end, so they do not hang
+     * open forever when the app never comes back. Marked closed_by_watchdog: if the tracker
+     * does come back and reports the real idle "end", upsertIdleTime extends the row to it.
+     *
+     * A row that opened AFTER $end lies outside the closed session and counts as nothing,
+     * so it is left untouched.
+     */
+    private function closeOpenIdle(int $sessionId, Carbon $end): void
+    {
+        if (!Schema::hasColumn('session_time_adjustments', 'closed_by_watchdog')) {
+            return;
+        }
+
+        DB::table('session_time_adjustments')
+            ->where('session_id', $sessionId)
+            ->whereNull('end_time')
+            ->where('start_time', '<', $end->format('Y-m-d H:i:s'))
+            ->update([
+                'end_time' => $end->format('Y-m-d H:i:s'),
+                'closed_by_watchdog' => 1,
+                'updated_at' => now(),
+            ]);
     }
 }

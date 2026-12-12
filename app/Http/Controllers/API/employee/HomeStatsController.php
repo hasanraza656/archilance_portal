@@ -116,14 +116,13 @@ class HomeStatsController extends Controller
         $to = $today->toDateString();
 
         $seconds = [];
-        $now = Carbon::now();
 
         // Chunk the user list so the IN() lists (sessions, then their idle
         // rows) stay a sensible size on a busy month.
         foreach ($people->keys()->chunk(150) as $idChunk) {
             $sessions = WorkSession::whereIn('user_id', $idChunk)
                 ->whereBetween('start_date', [$from, $to])
-                ->get(['id', 'user_id', 'start_date', 'start_time', 'end_date', 'end_time']);
+                ->get(['id', 'user_id', 'start_date', 'start_time', 'end_date', 'end_time', 'last_heartbeat']);
 
             if ($sessions->isEmpty()) {
                 continue;
@@ -152,7 +151,7 @@ class HomeStatsController extends Controller
                     if ($start->toDateString() !== $to) {
                         continue;
                     }
-                    $end = $now;
+                    $end = WorkSession::confirmedEndOf($session); // now() while live, last heartbeat once pending
                 } else {
                     try {
                         $end = Carbon::parse(($session->end_date ?: $session->start_date) . ' ' . $session->end_time);
@@ -162,7 +161,7 @@ class HomeStatsController extends Controller
                 }
 
                 $seconds[$session->user_id] = ($seconds[$session->user_id] ?? 0)
-                    + $this->sessionWorkedSeconds($adjustments->get($session->id, collect()), $start, $end);
+                    + $this->sessionWorkedSeconds($adjustments->get($session->id, collect()), $start, $end, empty($session->end_time) ? $end : null);
             }
         }
 
