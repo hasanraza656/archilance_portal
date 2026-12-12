@@ -181,7 +181,7 @@ class ChatInsights
         }
 
         $sessions = DB::table('work_sessions')->whereIn('user_id', $userIds)->whereIn('task_id', $taskIds)->where('start_date', '>=', $since)
-            ->get(['id', 'user_id', 'task_id', 'start_date', 'start_time', 'end_date', 'end_time']);
+            ->get(['id', 'user_id', 'task_id', 'start_date', 'start_time', 'end_date', 'end_time', 'last_heartbeat']);
         $adj = $sessions->isEmpty() ? collect() : DB::table('session_time_adjustments')->whereIn('session_id', $sessions->pluck('id'))->get(['session_id', 'start_time', 'end_time'])->groupBy('session_id');
 
         $out = [];

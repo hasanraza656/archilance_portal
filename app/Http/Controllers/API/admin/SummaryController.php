@@ -164,7 +164,7 @@ class SummaryController extends Controller
     private function aggregateRange(Carbon $from, Carbon $to): array
     {
         $sessions = WorkSession::query()
-            ->select('id', 'user_id', 'task_id', 'start_date', 'start_time', 'end_date', 'end_time', 'type')
+            ->select('id', 'user_id', 'task_id', 'start_date', 'start_time', 'end_date', 'end_time', 'type', 'last_heartbeat')
             // Excluded accounts are filtered out HERE, at the source, so they
             // are absent from the headline totals and the customer/project
             // breakdowns too — not just from the per-person lists further
@@ -766,7 +766,7 @@ class SummaryController extends Controller
         [$from, $to] = $this->resolveRange($request);
 
         $sessions = WorkSession::query()
-            ->select('id', 'start_date', 'start_time', 'end_date', 'end_time', 'type')
+            ->select('id', 'start_date', 'start_time', 'end_date', 'end_time', 'type', 'last_heartbeat')
             ->where('user_id', $employeeId)
             ->where(function ($q) use ($from, $to) {
                 $q->whereBetween('start_date', [$from->toDateString(), $to->toDateString()])
