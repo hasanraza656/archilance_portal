@@ -391,6 +391,7 @@ Route::middleware(['auth:sanctum', 'associateHr'])->group(function () {
         Route::get('/it-feedback', [App\Http\Controllers\API\ItFeedbackController::class, 'adminIndex']);
         Route::get('/hr-feedback', [App\Http\Controllers\API\HrFeedbackController::class, 'adminIndex']);
         Route::get('/tracker-errors', [App\Http\Controllers\API\TrackerErrorReportController::class, 'adminIndex']);
+        Route::get('/tracker-versions', [App\Http\Controllers\API\TrackerErrorReportController::class, 'versions']);
 
         Route::get('/internee-grading/summary', [App\Http\Controllers\API\admin\InterneeGradingAdminController::class, 'summary']);
         Route::get('/internee-rating', [App\Http\Controllers\API\admin\InterneeGradingAdminController::class, 'index']);
