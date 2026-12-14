@@ -128,7 +128,29 @@ class TrackerErrorReportController extends Controller
                     'version' => $r->app_version,
                     'os' => $r->os,
                     'seen' => $r->updated_at ? $r->updated_at->toDateTimeString() : (string) $r->log_date,
+                    'source' => 'report',
                 ];
+            }
+
+            // The version sent with each session start (users.tracker_version) reaches everyone, not only
+            // people whose tracker reported a problem. The newer of the two wins; the OS still comes from the
+            // report, since a session start does not send it.
+            if (Schema::hasColumn('users', 'tracker_version')) {
+                $started = \DB::table('users')
+                    ->whereNotNull('tracker_version')->where('tracker_version', '<>', '')
+                    ->get(['id', 'tracker_version', 'tracker_version_seen_at']);
+                foreach ($started as $u) {
+                    $seen = $u->tracker_version_seen_at ? Carbon::parse($u->tracker_version_seen_at)->toDateTimeString() : null;
+                    $current = $versions[$u->id] ?? null;
+                    if (!$current || ($seen && (!$current['seen'] || $seen > $current['seen']))) {
+                        $versions[$u->id] = [
+                            'version' => $u->tracker_version,
+                            'os' => $current['os'] ?? null,
+                            'seen' => $seen,
+                            'source' => 'session',
+                        ];
+                    }
+                }
             }
 
             return response()->json(['supported' => true, 'versions' => (object) $versions]);

@@ -261,6 +261,32 @@ class WorkSessionController extends Controller
         return response()->json($data);
     }
 
+    /**
+     * Saves the tracker version sent with a session start on the user (users.tracker_version / _seen_at).
+     * "seen" is the session's real start, so a start queued offline on an older build and synced later
+     * never overwrites a newer version. Never throws: until the columns exist it simply does nothing.
+     */
+    private function noteTrackerVersion($userId, $version, Carbon $startedAt): void
+    {
+        try {
+            $version = trim((string) $version);
+            if ($version === '' || strlen($version) > 40 || !preg_match('/^\d+(\.\d+){1,3}([-+.][0-9A-Za-z.-]+)?$/', $version)) {
+                return; // "unknown" or anything that is not a version number
+            }
+            $seen = $startedAt->copy()->setTimezone(config('app.timezone'))->format('Y-m-d H:i:s');
+            DB::table('users')
+                ->where('id', $userId)
+                ->where(function ($q) use ($seen) {
+                    $q->whereNull('tracker_version_seen_at')->orWhere('tracker_version_seen_at', '<=', $seen);
+                })
+                ->update(['tracker_version' => $version, 'tracker_version_seen_at' => $seen]);
+        } catch (\Throwable $e) {
+            if (stripos($e->getMessage(), 'tracker_version') === false) {
+                \Log::warning('Tracker version not saved: ' . $e->getMessage());
+            } // else the columns are not added yet: stay quiet
+        }
+    }
+
    public function store(Request $request)
     {
         $userId = Auth::id();
@@ -298,6 +324,10 @@ class WorkSessionController extends Controller
         } else {
             $startDateTime = $now->copy();
         }
+
+        // Remember which desktop app version this person runs (shown to admins on the Employees list).
+        // Done before any check below, since even a refused start tells us the installed version.
+        $this->noteTrackerVersion($userId, $request->input('version'), $startDateTime);
 
         // 1. Working-hours restriction — checked against the ACTUAL start instant so a session
         //    started within hours (but synced later while offline) is not wrongly rejected.
