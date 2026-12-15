@@ -88,6 +88,80 @@ class TrackerErrorReportController extends Controller
     }
 
     /**
+     * GET /api/admin/tracker-versions - admin only. The desktop app version each person was last seen running, taken
+     * from their newest daily report (the tracker sends its version and OS with every report it uploads).
+     * Answers { versions: { "<user_id>": { version, os, seen } } }; people with no report are simply absent.
+     */
+    public function versions()
+    {
+        try {
+            if (!Schema::hasTable('tracker_error_reports')) {
+                return response()->json(['supported' => false, 'versions' => (object) []]);
+            }
+
+            $latest = TrackerErrorReport::query()
+                ->whereNotNull('app_version')->where('app_version', '<>', '')
+                ->selectRaw('user_id, MAX(log_date) AS last_day')
+                ->groupBy('user_id');
+
+            $rows = TrackerErrorReport::query()
+                ->joinSub($latest, 'latest', function ($join) {
+                    $join->on('tracker_error_reports.user_id', '=', 'latest.user_id')
+                        ->on('tracker_error_reports.log_date', '=', 'latest.last_day');
+                })
+                ->whereNotNull('tracker_error_reports.app_version')->where('tracker_error_reports.app_version', '<>', '')
+                ->orderByDesc('tracker_error_reports.updated_at')
+                ->get([
+                    'tracker_error_reports.user_id',
+                    'tracker_error_reports.app_version',
+                    'tracker_error_reports.os',
+                    'tracker_error_reports.log_date',
+                    'tracker_error_reports.updated_at',
+                ]);
+
+            $versions = [];
+            foreach ($rows as $r) {
+                if (isset($versions[$r->user_id])) {
+                    continue; // one row per person and day, but stay safe if a day ever has two
+                }
+                $versions[$r->user_id] = [
+                    'version' => $r->app_version,
+                    'os' => $r->os,
+                    'seen' => $r->updated_at ? $r->updated_at->toDateTimeString() : (string) $r->log_date,
+                    'source' => 'report',
+                ];
+            }
+
+            // The version sent with each session start (users.tracker_version) reaches everyone, not only
+            // people whose tracker reported a problem. The newer of the two wins; the OS still comes from the
+            // report, since a session start does not send it.
+            if (Schema::hasColumn('users', 'tracker_version')) {
+                $started = \DB::table('users')
+                    ->whereNotNull('tracker_version')->where('tracker_version', '<>', '')
+                    ->get(['id', 'tracker_version', 'tracker_version_seen_at']);
+                foreach ($started as $u) {
+                    $seen = $u->tracker_version_seen_at ? Carbon::parse($u->tracker_version_seen_at)->toDateTimeString() : null;
+                    $current = $versions[$u->id] ?? null;
+                    if (!$current || ($seen && (!$current['seen'] || $seen > $current['seen']))) {
+                        $versions[$u->id] = [
+                            'version' => $u->tracker_version,
+                            'os' => $current['os'] ?? null,
+                            'seen' => $seen,
+                            'source' => 'session',
+                        ];
+                    }
+                }
+            }
+
+            return response()->json(['supported' => true, 'versions' => (object) $versions]);
+        } catch (\Throwable $e) {
+            \Log::warning('Tracker versions not loaded: ' . $e->getMessage());
+
+            return response()->json(['supported' => false, 'versions' => (object) []]);
+        }
+    }
+
+    /**
      * GET /api/admin/tracker-errors - admin only. One row per person per day, newest first, with filters
      * (dates, person, kind, errors only) and totals for everything the filters match.
      */

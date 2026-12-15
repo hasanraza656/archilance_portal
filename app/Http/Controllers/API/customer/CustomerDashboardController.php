@@ -267,7 +267,7 @@ class CustomerDashboardController extends Controller
         }
 
         foreach (array_chunk($taskIds, 800) as $chunk) {
-            $sessions = WorkSession::whereIn('task_id', $chunk)->get(['id', 'task_id', 'start_date', 'start_time', 'end_date', 'end_time']);
+            $sessions = WorkSession::whereIn('task_id', $chunk)->get(['id', 'task_id', 'start_date', 'start_time', 'end_date', 'end_time', 'last_heartbeat']);
             if ($sessions->isEmpty()) {
                 continue;
             }
@@ -282,8 +282,8 @@ class CustomerDashboardController extends Controller
             foreach ($sessions as $s) {
                 try {
                     $start = Carbon::parse($s->start_date . ' ' . $s->start_time);
-                    $end = is_null($s->end_time) ? now() : Carbon::parse(($s->end_date ?? $s->start_date) . ' ' . $s->end_time);
-                    $sec = $this->sessionWorkedSeconds($adjustments[$s->id] ?? [], $start, $end);
+                    $end = WorkSession::confirmedEndOf($s); // running: now() while live, last heartbeat once pending
+                    $sec = $this->sessionWorkedSeconds($adjustments[$s->id] ?? [], $start, $end, is_null($s->end_time) ? $end : null);
                 } catch (\Throwable $e) {
                     continue;
                 }

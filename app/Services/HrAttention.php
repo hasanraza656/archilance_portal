@@ -267,7 +267,7 @@ class HrAttention
         }
         $lo = $prev ? $prev[0] : $from;
         $hasProof = Schema::hasColumn('work_sessions', 'proof_path');
-        $cols = ['id', 'user_id', 'start_date', 'start_time', 'end_date', 'end_time', 'type'];
+        $cols = ['id', 'user_id', 'start_date', 'start_time', 'end_date', 'end_time', 'type', 'last_heartbeat'];
         if ($hasProof) {
             $cols[] = 'proof_path';
         }
@@ -296,7 +296,7 @@ class HrAttention
                     if (!$start) {
                         continue;
                     }
-                    $end = is_null($s->end_time) ? Carbon::now() : $this->parse(($s->end_date ?? $s->start_date) . ' ' . $s->end_time);
+                    $end = is_null($s->end_time) ? WorkSession::confirmedEndOf($s) : $this->parse(($s->end_date ?? $s->start_date) . ' ' . $s->end_time);
                     if (!$end) {
                         continue;
                     }
@@ -308,7 +308,7 @@ class HrAttention
                         if ($ce->lessThanOrEqualTo($cs)) {
                             continue;
                         }
-                        $idle = $this->sessionIdleSeconds(collect($adj[$s->id] ?? []), $cs, $ce);
+                        $idle = $this->sessionIdleSeconds(collect($adj[$s->id] ?? []), $cs, $ce, is_null($s->end_time) ? $end : null);
                         $dur = (int) abs($ce->diffInSeconds($cs));
                         $worked = max(0, $dur - $idle);
                         if ($worked === 0 && $idle === 0) {

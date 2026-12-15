@@ -283,9 +283,14 @@ class UserManagementController extends Controller
                     if ($session && is_null($session->end_date) && is_null($session->end_time)) {
                         $user->timer_status = 'Online';
                         $user->start_datetime = $session->start_date . ' ' . $session->start_time;
+                        // 'live' or 'pending' (app quiet / offline, time not synced yet).
+                        $user->sync_status = $session->syncStatus();
+                        $user->last_heartbeat = $session->last_heartbeat;
                     } else {
                         $user->timer_status = 'Offline';
                         $user->start_datetime = null;
+                        $user->sync_status = null;
+                        $user->last_heartbeat = null;
                     }
 
                     unset($user->workSessions); // clean response

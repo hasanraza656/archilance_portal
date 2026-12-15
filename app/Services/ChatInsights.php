@@ -181,7 +181,7 @@ class ChatInsights
         }
 
         $sessions = DB::table('work_sessions')->whereIn('user_id', $userIds)->whereIn('task_id', $taskIds)->where('start_date', '>=', $since)
-            ->get(['id', 'user_id', 'task_id', 'start_date', 'start_time', 'end_date', 'end_time']);
+            ->get(['id', 'user_id', 'task_id', 'start_date', 'start_time', 'end_date', 'end_time', 'last_heartbeat']);
         $adj = $sessions->isEmpty() ? collect() : DB::table('session_time_adjustments')->whereIn('session_id', $sessions->pluck('id'))->get(['session_id', 'start_time', 'end_time'])->groupBy('session_id');
 
         $out = [];
@@ -238,7 +238,7 @@ class ChatInsights
         $weekStart = now()->startOfWeek(Carbon::MONDAY)->toDateString();
 
         $sessions = DB::table('work_sessions')->where('user_id', $uid)->where('start_date', '>=', $weekStart)->where('start_date', '<=', $today)
-            ->get(['id', 'start_date', 'start_time', 'end_date', 'end_time']);
+            ->get(['id', 'start_date', 'start_time', 'end_date', 'end_time', 'last_heartbeat']);
         $adj = $sessions->isEmpty() ? collect() : DB::table('session_time_adjustments')->whereIn('session_id', $sessions->pluck('id'))->get(['session_id', 'start_time', 'end_time'])->groupBy('session_id');
 
         $t = 0;
@@ -263,12 +263,12 @@ class ChatInsights
                 if ($start->toDateString() !== now()->toDateString()) {
                     return 0;
                 }
-                $end = now();
+                $end = \App\Models\WorkSession::confirmedEndOf($s); // now() while live, last heartbeat once pending
             } else {
                 $end = Carbon::parse(($s->end_date ?: $s->start_date) . ' ' . $s->end_time);
             }
 
-            return $this->sessionWorkedSeconds($adjustments, $start, $end);
+            return $this->sessionWorkedSeconds($adjustments, $start, $end, empty($s->end_time) ? $end : null);
         } catch (\Throwable $e) {
             return 0;
         }

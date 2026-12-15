@@ -73,8 +73,14 @@ class WorkSessionController extends Controller
             foreach ($sessions as $session) {
                 $sessionStart = Carbon::parse($session->start_date . ' ' . $session->start_time);
 
-                if (is_null($session->end_time)) {
-                    $sessionEnd = now();
+                // A running session only counts up to the moment we have proof of: now() while the
+                // app is live, its last heartbeat once it has gone quiet (offline / closed).
+                $isRunning = is_null($session->end_time);
+                $session->sync_status = $session->syncStatus();
+                $session->confirmed_until = $isRunning ? $session->last_heartbeat : null;
+
+                if ($isRunning) {
+                    $sessionEnd = $session->confirmedEnd();
                     $session->total_time = 'Running';
                 } else {
                     $endDate = $session->end_date ?? $session->start_date;
@@ -122,13 +128,16 @@ class WorkSessionController extends Controller
                 // overlap (e.g. a real-time idle that overlaps a sleep-gap idle); summing each
                 // one independently would double-subtract the overlap and drive worked time
                 // negative. Union them so each real second of idle is counted exactly once.
+                // An idle that is still OPEN on a running session runs up to $sessionEnd, so the
+                // worked time stops while the diary says "idle". On a closed session an open row
+                // is a leftover and still counts as nothing (old reports stay unchanged).
                 $intervals = [];
                 foreach ($adjustments as $adj) {
-                    if (empty($adj->start_time) || empty($adj->end_time)) {
+                    if (empty($adj->start_time) || (empty($adj->end_time) && !$isRunning)) {
                         continue;
                     }
                     $s = Carbon::parse($adj->start_time);
-                    $e = Carbon::parse($adj->end_time);
+                    $e = empty($adj->end_time) ? $sessionEnd->copy() : Carbon::parse($adj->end_time);
                     if ($e->lte($s)) {
                         continue;
                     }
@@ -252,6 +261,32 @@ class WorkSessionController extends Controller
         return response()->json($data);
     }
 
+    /**
+     * Saves the tracker version sent with a session start on the user (users.tracker_version / _seen_at).
+     * "seen" is the session's real start, so a start queued offline on an older build and synced later
+     * never overwrites a newer version. Never throws: until the columns exist it simply does nothing.
+     */
+    private function noteTrackerVersion($userId, $version, Carbon $startedAt): void
+    {
+        try {
+            $version = trim((string) $version);
+            if ($version === '' || strlen($version) > 40 || !preg_match('/^\d+(\.\d+){1,3}([-+.][0-9A-Za-z.-]+)?$/', $version)) {
+                return; // "unknown" or anything that is not a version number
+            }
+            $seen = $startedAt->copy()->setTimezone(config('app.timezone'))->format('Y-m-d H:i:s');
+            DB::table('users')
+                ->where('id', $userId)
+                ->where(function ($q) use ($seen) {
+                    $q->whereNull('tracker_version_seen_at')->orWhere('tracker_version_seen_at', '<=', $seen);
+                })
+                ->update(['tracker_version' => $version, 'tracker_version_seen_at' => $seen]);
+        } catch (\Throwable $e) {
+            if (stripos($e->getMessage(), 'tracker_version') === false) {
+                \Log::warning('Tracker version not saved: ' . $e->getMessage());
+            } // else the columns are not added yet: stay quiet
+        }
+    }
+
    public function store(Request $request)
     {
         $userId = Auth::id();
@@ -289,6 +324,10 @@ class WorkSessionController extends Controller
         } else {
             $startDateTime = $now->copy();
         }
+
+        // Remember which desktop app version this person runs (shown to admins on the Employees list).
+        // Done before any check below, since even a refused start tells us the installed version.
+        $this->noteTrackerVersion($userId, $request->input('version'), $startDateTime);
 
         // 1. Working-hours restriction — checked against the ACTUAL start instant so a session
         //    started within hours (but synced later while offline) is not wrongly rejected.

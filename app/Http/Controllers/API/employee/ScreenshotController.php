@@ -10,6 +10,7 @@ use App\Models\WorkSession;
 use App\Models\SessionTimeAdjustment;
 use Illuminate\Support\Facades\DB;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Schema;
 
 use Illuminate\Support\Facades\Storage;
 use Intervention\Image\ImageManager;
@@ -643,6 +644,33 @@ class ScreenshotController extends Controller
             // event closed the idle out of band). Without this guard, a legitimate stretch of
             // ACTIVE work would be recorded as idle and subtracted from worked time.
             if ($idleAction === 'end') {
+                // ...except the one the heartbeat watchdog closed for us. It ended that idle at
+                // the session's last known activity, a guess made while the app was silent. This
+                // "end" is the real one (typically replayed from the offline queue), so extend
+                // the row to it — otherwise the rest of that idle would count as worked time once
+                // the app's stop extends the auto-closed session.
+                $watchdogClosed = Schema::hasColumn('session_time_adjustments', 'closed_by_watchdog')
+                    ? SessionTimeAdjustment::where('session_id', $sessionId)
+                        ->where('closed_by_watchdog', true)
+                        ->where('start_time', '<=', $eventTime)
+                        ->orderByDesc('start_time')
+                        ->first()
+                    : null;
+
+                if ($watchdogClosed) {
+                    if ($eventTime->greaterThan(Carbon::parse($watchdogClosed->end_time))) {
+                        $watchdogClosed->end_time = $eventTime;
+                    }
+                    $watchdogClosed->closed_by_watchdog = false;
+                    $watchdogClosed->save();
+
+                    return response()->json([
+                        'status' => 'success',
+                        'message' => 'Idle period closed.',
+                        'data' => $watchdogClosed,
+                    ]);
+                }
+
                 return response()->json([
                     'status' => 'skipped',
                     'message' => 'No open idle period to close.',

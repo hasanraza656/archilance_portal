@@ -66,7 +66,7 @@ class WorkPulseController extends Controller
                 $lastWeekStart->copy()->subDay()->toDateString(),
                 $today->copy()->addDay()->toDateString(),
             ])
-            ->get(['id', 'start_date', 'start_time', 'end_date', 'end_time', 'type']);
+            ->get(['id', 'start_date', 'start_time', 'end_date', 'end_time', 'type', 'last_heartbeat']);
 
         $adjustments = $sessions->isEmpty()
             ? collect()
@@ -82,8 +82,6 @@ class WorkPulseController extends Controller
             $perDay[$d->toDateString()] = 0;
             $manualPerDay[$d->toDateString()] = 0;
         }
-
-        $now = Carbon::now();
 
         foreach ($sessions as $session) {
             try {
@@ -101,7 +99,7 @@ class WorkPulseController extends Controller
                 if ($localDay !== $today->toDateString()) {
                     continue;
                 }
-                $end = $now;
+                $end = WorkSession::confirmedEndOf($session); // now() while live, last heartbeat once pending
             } else {
                 try {
                     $end = Carbon::parse(($session->end_date ?: $session->start_date) . ' ' . $session->end_time);
@@ -126,7 +124,7 @@ class WorkPulseController extends Controller
                     continue;
                 }
 
-                $seconds = $this->sessionWorkedSeconds($adjustments->get($session->id, collect()), $segStart, $segEnd);
+                $seconds = $this->sessionWorkedSeconds($adjustments->get($session->id, collect()), $segStart, $segEnd, empty($session->end_time) ? $end : null);
                 $perDay[$day] += $seconds;
                 if ($session->type === 'Manual') {
                     $manualPerDay[$day] += $seconds; // already inside worked_seconds; sent separately so the tracker can split it

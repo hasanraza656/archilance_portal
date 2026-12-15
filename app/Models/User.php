@@ -163,9 +163,10 @@ class User extends Authenticatable
     foreach ($sessions as $session) {
         $sessionStart = Carbon::parse($session->start_date . ' ' . $session->start_time);
         
-        $sessionEnd = $session->end_time
-            ? Carbon::parse(($session->end_date ?? $session->start_date) . ' ' . $session->end_time)
-            : now();
+        // A running session counts only up to what is confirmed: now() while the app is
+        // live, its last heartbeat once the app has gone quiet (offline / closed).
+        $isRunning = !$session->end_time;
+        $sessionEnd = WorkSession::confirmedEndOf($session);
 
         $sessionDuration = 0;
 
@@ -192,7 +193,7 @@ class User extends Authenticatable
                 ->where('session_id', $session->id)
                 ->get();
 
-        foreach ($this->mergeIdleIntervals($adjustments) as $mergedInterval) {
+        foreach ($this->mergeIdleIntervals($adjustments, $isRunning ? $sessionEnd : null) as $mergedInterval) {
             [$mergedStart, $mergedEnd] = $mergedInterval;
 
             // Clamp to the session bounds before the per-day split.

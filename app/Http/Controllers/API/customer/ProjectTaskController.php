@@ -165,7 +165,7 @@ class ProjectTaskController extends Controller
                 $sessionStart = Carbon::parse($session->start_date . ' ' . $session->start_time);
 
                 if (is_null($session->end_time)) {
-                    $sessionEnd = now();
+                    $sessionEnd = WorkSession::confirmedEndOf($session); // now() while live, last heartbeat once pending
                 } else {
                     $endDate = $session->end_date ?? $session->start_date;
                     $sessionEnd = Carbon::parse($endDate . ' ' . $session->end_time);
@@ -179,7 +179,7 @@ class ProjectTaskController extends Controller
                 $adjustments = DB::table('session_time_adjustments')
                     ->where('session_id', $session->id)
                     ->get();
-                $adjustmentSeconds = $this->sessionIdleSeconds($adjustments, $sessionStart, $sessionEnd);
+                $adjustmentSeconds = $this->sessionIdleSeconds($adjustments, $sessionStart, $sessionEnd, is_null($session->end_time) ? $sessionEnd : null);
 
                 $netSeconds = $sessionDuration - $adjustmentSeconds;
                 if ($netSeconds > 0) {
@@ -215,7 +215,7 @@ class ProjectTaskController extends Controller
                 
                 // Parse end time (handle running sessions and null end dates)
                 if (is_null($session->end_time)) {
-                    $sessionEnd = now();
+                    $sessionEnd = WorkSession::confirmedEndOf($session); // now() while live, last heartbeat once pending
                   //  \Log::info("Session is still running, using current time");
                 } else {
                     $endDate = $session->end_date ?? $session->start_date;
@@ -245,7 +245,7 @@ class ProjectTaskController extends Controller
                 // Merge overlapping idle rows and clamp them to this session's own window,
                 // so the same minute can never be subtracted twice and idle can never
                 // exceed the session duration.
-                $adjustmentSeconds = $this->sessionIdleSeconds($adjustments, $sessionStart, $sessionEnd);
+                $adjustmentSeconds = $this->sessionIdleSeconds($adjustments, $sessionStart, $sessionEnd, is_null($session->end_time) ? $sessionEnd : null);
 
                 $netSeconds = $sessionDuration - $adjustmentSeconds;
                // \Log::info("Net seconds after adjustments: $netSeconds");

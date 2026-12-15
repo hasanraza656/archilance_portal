@@ -64,7 +64,7 @@ class WorkHoursPolicy
         $sessions = WorkSession::whereIn('user_id', $userIds)
             ->whereDate('start_date', '>=', $start->toDateString())
             ->whereDate('start_date', '<=', $end->toDateString())
-            ->get(['id', 'user_id', 'start_date', 'start_time', 'end_date', 'end_time']);
+            ->get(['id', 'user_id', 'start_date', 'start_time', 'end_date', 'end_time', 'last_heartbeat']);
 
         $adjustments = [];
         foreach (array_chunk($sessions->pluck('id')->all(), 800) as $ids) {
@@ -75,8 +75,8 @@ class WorkHoursPolicy
         foreach ($sessions as $s) {
             try {
                 $from = Carbon::parse($s->start_date . ' ' . $s->start_time);
-                $to = is_null($s->end_time) ? now() : Carbon::parse(($s->end_date ?? $s->start_date) . ' ' . $s->end_time);
-                $worked[$s->user_id] += $this->sessionWorkedSeconds($adjustments[$s->id] ?? [], $from, $to);
+                $to = WorkSession::confirmedEndOf($s); // running: now() while live, last heartbeat once pending
+                $worked[$s->user_id] += $this->sessionWorkedSeconds($adjustments[$s->id] ?? [], $from, $to, is_null($s->end_time) ? $to : null);
             } catch (\Throwable $e) {
                 continue;
             }

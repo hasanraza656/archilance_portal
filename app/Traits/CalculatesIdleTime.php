@@ -30,13 +30,16 @@ trait CalculatesIdleTime
     /**
      * Normalise idle rows into a sorted, NON-OVERLAPPING list of [start, end].
      *
-     * Rows that are still open (no end_time), unparseable, or zero/negative
-     * length are dropped — an open idle contributes nothing until it is closed.
+     * Unparseable or zero/negative length rows are dropped. A row that is still
+     * open (no end_time) is dropped too, unless $openEnd is given: then it runs
+     * up to $openEnd. Pass $openEnd ONLY for a running session (its
+     * WorkSession::confirmedEnd()), so the worked time stops while the user is
+     * idle. On a closed session an open row is a leftover and stays at zero.
      *
      * @param  iterable|null  $adjustments  rows exposing start_time / end_time
      * @return array<int, array{0: Carbon, 1: Carbon}>
      */
-    protected function mergeIdleIntervals($adjustments): array
+    protected function mergeIdleIntervals($adjustments, ?Carbon $openEnd = null): array
     {
         $intervals = [];
 
@@ -44,13 +47,13 @@ trait CalculatesIdleTime
             $rawStart = is_array($adj) ? ($adj['start_time'] ?? null) : ($adj->start_time ?? null);
             $rawEnd   = is_array($adj) ? ($adj['end_time'] ?? null)   : ($adj->end_time ?? null);
 
-            if (empty($rawStart) || empty($rawEnd)) {
+            if (empty($rawStart) || (empty($rawEnd) && is_null($openEnd))) {
                 continue;
             }
 
             try {
                 $start = Carbon::parse($rawStart);
-                $end   = Carbon::parse($rawEnd);
+                $end   = empty($rawEnd) ? $openEnd->copy() : Carbon::parse($rawEnd);
             } catch (\Throwable $e) {
                 continue;
             }
@@ -120,11 +123,12 @@ trait CalculatesIdleTime
      * exceed the session duration, so net worked time can never go negative.
      *
      * @param  iterable|null  $adjustments
+     * @param  Carbon|null    $openEnd  running sessions only — see mergeIdleIntervals()
      */
-    protected function sessionIdleSeconds($adjustments, Carbon $sessionStart, Carbon $sessionEnd): int
+    protected function sessionIdleSeconds($adjustments, Carbon $sessionStart, Carbon $sessionEnd, ?Carbon $openEnd = null): int
     {
         return $this->idleSecondsBetween(
-            $this->mergeIdleIntervals($adjustments),
+            $this->mergeIdleIntervals($adjustments, $openEnd),
             $sessionStart,
             $sessionEnd
         );
@@ -134,15 +138,16 @@ trait CalculatesIdleTime
      * Convenience: net worked seconds for one session, never negative.
      *
      * @param  iterable|null  $adjustments
+     * @param  Carbon|null    $openEnd  running sessions only — see mergeIdleIntervals()
      */
-    protected function sessionWorkedSeconds($adjustments, Carbon $sessionStart, Carbon $sessionEnd): int
+    protected function sessionWorkedSeconds($adjustments, Carbon $sessionStart, Carbon $sessionEnd, ?Carbon $openEnd = null): int
     {
         if ($sessionEnd->lte($sessionStart)) {
             return 0;
         }
 
         $duration = (int) abs($sessionEnd->diffInSeconds($sessionStart));
-        $idle     = $this->sessionIdleSeconds($adjustments, $sessionStart, $sessionEnd);
+        $idle     = $this->sessionIdleSeconds($adjustments, $sessionStart, $sessionEnd, $openEnd);
 
         return (int) max(0, $duration - $idle);
     }

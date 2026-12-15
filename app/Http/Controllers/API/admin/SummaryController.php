@@ -164,7 +164,7 @@ class SummaryController extends Controller
     private function aggregateRange(Carbon $from, Carbon $to): array
     {
         $sessions = WorkSession::query()
-            ->select('id', 'user_id', 'task_id', 'start_date', 'start_time', 'end_date', 'end_time', 'type')
+            ->select('id', 'user_id', 'task_id', 'start_date', 'start_time', 'end_date', 'end_time', 'type', 'last_heartbeat')
             // Excluded accounts are filtered out HERE, at the source, so they
             // are absent from the headline totals and the customer/project
             // breakdowns too — not just from the per-person lists further
@@ -222,7 +222,7 @@ class SummaryController extends Controller
             }
 
             $sessionEnd = is_null($session->end_time)
-                ? Carbon::now()
+                ? WorkSession::confirmedEndOf($session) // now() while live, last heartbeat once pending
                 : $this->safeParse(($session->end_date ?? $session->start_date) . ' ' . $session->end_time);
             if (!$sessionEnd) {
                 continue;
@@ -238,7 +238,8 @@ class SummaryController extends Controller
             $idleSeconds = $this->sessionIdleSeconds(
                 $adjustmentsBySession->get($session->id, collect()),
                 $clampedStart,
-                $clampedEnd
+                $clampedEnd,
+                is_null($session->end_time) ? $sessionEnd : null
             );
             $duration = (int) abs($clampedEnd->diffInSeconds($clampedStart));
             $workedSeconds = max(0, $duration - $idleSeconds);
@@ -765,7 +766,7 @@ class SummaryController extends Controller
         [$from, $to] = $this->resolveRange($request);
 
         $sessions = WorkSession::query()
-            ->select('id', 'start_date', 'start_time', 'end_date', 'end_time', 'type')
+            ->select('id', 'start_date', 'start_time', 'end_date', 'end_time', 'type', 'last_heartbeat')
             ->where('user_id', $employeeId)
             ->where(function ($q) use ($from, $to) {
                 $q->whereBetween('start_date', [$from->toDateString(), $to->toDateString()])
@@ -799,7 +800,7 @@ class SummaryController extends Controller
                 }
 
                 $sessionEnd = is_null($session->end_time)
-                    ? Carbon::now()
+                    ? WorkSession::confirmedEndOf($session) // now() while live, last heartbeat once pending
                     : $this->safeParse(($session->end_date ?? $session->start_date) . ' ' . $session->end_time);
                 if (!$sessionEnd) {
                     continue;
@@ -815,7 +816,8 @@ class SummaryController extends Controller
                 $idleSeconds = $this->sessionIdleSeconds(
                     $adjustmentsBySession->get($session->id, collect()),
                     $clampedStart,
-                    $clampedEnd
+                    $clampedEnd,
+                    is_null($session->end_time) ? $sessionEnd : null
                 );
                 $duration = (int) abs($clampedEnd->diffInSeconds($clampedStart));
                 $workedSeconds = max(0, $duration - $idleSeconds);

@@ -342,16 +342,15 @@ class ProjectTaskController extends Controller
         foreach ($sessions as $session) {
             try {
                 $sessionStart = Carbon::parse($session->start_date . ' ' . $session->start_time);
-                $sessionEnd   = is_null($session->end_time)
-                    ? now()
-                    : Carbon::parse(($session->end_date ?? $session->start_date) . ' ' . $session->end_time);
+                $sessionEnd   = WorkSession::confirmedEndOf($session); // running: now() while live, last heartbeat once pending
 
                 $sessionDuration = abs($sessionEnd->diffInSeconds($sessionStart));
 
                 $adjustmentSeconds = $this->sessionIdleSeconds(
                     $adjustmentsBySession->get($session->id, collect()),
                     $sessionStart,
-                    $sessionEnd
+                    $sessionEnd,
+                    is_null($session->end_time) ? $sessionEnd : null
                 );
 
                 $netSeconds = (int) max(0, $sessionDuration - $adjustmentSeconds);
