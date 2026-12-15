@@ -384,12 +384,18 @@ class LeavePolicy
     }
 
     /**
-     * Annual Leave Renewal & Waiting Period: once the Annual quota has been
-     * RENEWED for a new leave year, the renewed quota cannot be used until 4
-     * months after the renewal date (the start of that leave year).
+     * Annual Leave Renewal & Waiting Period (December 2026 rule): the renewed
+     * quota opens on the renewal date, UNLESS the person took Annual Leave
+     * shortly before it. Then it opens 4 months after the END of their last
+     * Annual Leave (taken before the renewal), whichever is later.
+     *
+     *   last Annual Leave ended June 2026, leave year renews August 2026
+     *     -> usable from October 2026 (June + 4 months)
+     *   no Annual Leave in the 4 months before the renewal
+     *     -> usable straight away, on the renewal date
      *
      * Returns the first day Annual Leave of the leave year containing $reference
-     * may be taken, or null when no waiting applies. The very first leave year
+     * may be taken, or null when nothing holds it back. The very first leave year
      * (starting on the joining date) is the initial grant, not a renewal — it is
      * governed by the probation rule instead — so it returns null.
      */
@@ -407,7 +413,36 @@ class LeavePolicy
             }
         }
 
-        return $cycleStart->copy()->addMonthsNoOverflow(self::ANNUAL_RENEWAL_WAIT_MONTHS)->startOfDay();
+        $lastEnd = $this->lastAnnualLeaveEndBefore($cycleStart);
+        if (!$lastEnd) {
+            return null;
+        }
+
+        $opensOn = $lastEnd->copy()->addMonthsNoOverflow(self::ANNUAL_RENEWAL_WAIT_MONTHS)->startOfDay();
+
+        // The 4 months were already over when the leave year renewed: nothing holds it back.
+        return $opensOn->gt($cycleStart) ? $opensOn : null;
+    }
+
+    /**
+     * The last day of the most recent (not rejected) Annual Leave that started before $cycleStart,
+     * i.e. the last Annual Leave of an earlier leave year (or one running over the renewal date).
+     */
+    public function lastAnnualLeaveEndBefore(Carbon $cycleStart): ?Carbon
+    {
+        $rows = LeaveRequest::where('user_id', $this->user->id)
+            ->where('status', '!=', 'Rejected')
+            ->whereDate('start_date', '<', $cycleStart->toDateString())
+            ->orderByDesc('end_date')
+            ->get(['leave_type', 'start_date', 'end_date']);
+
+        foreach ($rows as $row) {
+            if (self::normalizeType($row->leave_type) === self::ANNUAL) {
+                return Carbon::parse($row->end_date)->startOfDay();
+            }
+        }
+
+        return null;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -591,8 +626,9 @@ class LeavePolicy
                     . ($probationEnd ? ' on ' . $probationEnd->toDateString() : '') . '.';
             } elseif ($type === self::ANNUAL && ($waitUntil = $this->annualEligibleFrom($reference)) && $reference->copy()->startOfDay()->lt($waitUntil)) {
                 $available = false;
-                $note      = 'Your Annual Leave quota renewed on ' . $cycleStart->toDateString() . '. It can be used from '
-                    . $waitUntil->toDateString() . ', after the ' . self::ANNUAL_RENEWAL_WAIT_MONTHS . '-month waiting period.';
+                $note      = 'Your Annual Leave quota renewed on ' . $cycleStart->toDateString() . ', but you took Annual Leave less than '
+                    . self::ANNUAL_RENEWAL_WAIT_MONTHS . ' months before that. It can be used from '
+                    . $waitUntil->toDateString() . ' (' . self::ANNUAL_RENEWAL_WAIT_MONTHS . ' months after your last Annual Leave).';
             } elseif ($type === self::CASUAL && $onProbation) {
                 $note = 'During probation a maximum of ' . self::CASUAL_PROBATION_MAX
                     . ' casual days may be used (' . $this->casualUsedDuringProbation() . ' used so far).';
@@ -705,14 +741,15 @@ class LeavePolicy
                 . ($probationEnd ? ', which ends on ' . $probationEnd->toDateString() : '') . '.';
         }
 
-        // Renewal waiting period: the renewed quota opens 4 months after the leave year renews.
+        // Renewal waiting period: the renewed quota opens 4 months after the last Annual Leave taken before the renewal.
         $eligibleFrom = $this->annualEligibleFrom($start);
         if ($eligibleFrom && $start->lt($eligibleFrom)) {
             [$renewedOn] = $this->cycleFor($start);
 
             return 'Annual Leave cannot be taken within ' . self::ANNUAL_RENEWAL_WAIT_MONTHS
-                . ' months of your quota renewal. Your Annual Leave renewed on ' . $renewedOn->toDateString()
-                . ', so it can be used from ' . $eligibleFrom->toDateString() . '.';
+                . ' months of your last Annual Leave. Your Annual Leave renewed on ' . $renewedOn->toDateString()
+                . ', but because you took Annual Leave shortly before that, the renewed quota can be used from '
+                . $eligibleFrom->toDateString() . '.';
         }
 
         $notice = $this->noticeDaysFor($start);
