@@ -69,6 +69,7 @@ class WorkSessionController extends Controller
 
             $overallTotalSeconds = 0;
             $time_strings_hr = [];
+            $exact_seconds_total = 0; // exact net seconds of finished sessions (summing the rounded "Xh Ym" texts lost up to a minute per session)
 
             foreach ($sessions as $session) {
                 $sessionStart = Carbon::parse($session->start_date . ' ' . $session->start_time);
@@ -196,6 +197,7 @@ class WorkSessionController extends Controller
                     $minutes = floor(($netSeconds % 3600) / 60);
                     $session->total_time = sprintf('%dh %dm', $hours, $minutes);
                     $time_strings_hr[] = $session->total_time;
+                    $exact_seconds_total += $netSeconds;
                 }
 
                 $session->raw_calculation = [
@@ -215,15 +217,7 @@ class WorkSessionController extends Controller
             }
 
             // Calculate total time string
-            $totalMinutes = 0;
-            foreach ($time_strings_hr as $time) {
-                preg_match('/(\d+)h (\d+)m/', $time, $matches);
-                if (count($matches) === 3) {
-                    $hours = (int) $matches[1];
-                    $minutes = (int) $matches[2];
-                    $totalMinutes += ($hours * 60) + $minutes;
-                }
-            }
+            $totalMinutes = intdiv($exact_seconds_total, 60);
 
             $totalHours = floor($totalMinutes / 60);
             $remainingMinutes = $totalMinutes % 60;

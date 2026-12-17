@@ -196,6 +196,11 @@ class EmployeeEvaluationController extends Controller
     {
         $me = Auth::user();
 
+        // People on the "no grading pop-ups" list (config/grading.php) are never asked.
+        if (in_array((int) Auth::id(), (array) config('grading.exempt_user_ids', []), true)) {
+            return response()->json($this->emptyPending(false));
+        }
+
         if (!$this->tableReady()) {
             return response()->json($this->emptyPending(false));
         }

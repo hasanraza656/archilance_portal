@@ -861,6 +861,9 @@ Route::prefix('announcements')->middleware('auth:sanctum')->group(function () {
     Route::post('/{key}/seen', [App\Http\Controllers\API\AnnouncementController::class, 'markSeen']);
 });
 
+// Recap 2026 - a person's own year in numbers. Off unless RECAP_ENABLED=true (test users only while RECAP_TEST_USER_IDS is set).
+Route::get('/recap', [App\Http\Controllers\API\RecapController::class, 'show'])->middleware('auth:sanctum');
+
 // HR "people who need attention" (HR Team + admins; the controller enforces it).
 Route::prefix('hr-attention')->middleware('auth:sanctum')->group(function () {
     Route::get('/', [App\Http\Controllers\API\HrAttentionController::class, 'index']);

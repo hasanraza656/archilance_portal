@@ -86,6 +86,18 @@ class InterneeRatingController extends Controller
     {
         $manager = Auth::user();
 
+        // People on the "no grading pop-ups" list (config/grading.php) are never asked.
+        if (in_array((int) Auth::id(), (array) config('grading.exempt_user_ids', []), true)) {
+            return response()->json([
+                'is_manager' => false,
+                'total_internees' => 0,
+                'has_pending' => false,
+                'total_pending' => 0,
+                'next' => null,
+                'pending' => [],
+            ]);
+        }
+
         // An explicit ?date= keeps the original single-day behaviour (unchanged).
         // Without it we sweep a window of recent days, OLDEST first, so days the
         // manager missed are still collected instead of only yesterday.

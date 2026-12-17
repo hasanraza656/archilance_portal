@@ -38,7 +38,10 @@ class ManagerEvaluationController extends Controller
 
     public function pending()
     {
-        $items = $this->service()->pending(Auth::user(), Carbon::today());
+        // People on the "no grading pop-ups" list (config/grading.php) are never asked.
+        $items = in_array((int) Auth::id(), (array) config('grading.exempt_user_ids', []), true)
+            ? []
+            : $this->service()->pending(Auth::user(), Carbon::today());
 
         return response()->json([
             'has_pending' => count($items) > 0,
