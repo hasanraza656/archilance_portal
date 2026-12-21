@@ -96,6 +96,7 @@ class PayrollController extends Controller
         return response()->json([
             'data'       => $run,
             'payslips'   => $payslips,
+            'salary_changes' => $this->salaryChangesFor($run, $payslips),
             'editable'   => $run->isEditable(),
             'payable'    => $run->isPayable(),
             'adjustable' => $run->canAdjust(),
@@ -103,6 +104,38 @@ class PayrollController extends Controller
             'advanced'   => PayrollSchema::advanced(),
             'restricted' => PayrollAccess::restricted(),
         ]);
+    }
+
+    /**
+     * Salary increments that take effect in this run's month, for the people on the (visible) payslips only.
+     * Read-only and additive: it feeds the "salary increments" part of the payroll report. Never fails the page.
+     */
+    private function salaryChangesFor($run, $payslips): array
+    {
+        try {
+            if (!\Illuminate\Support\Facades\Schema::hasTable('salary_revisions')) {
+                return [];
+            }
+            $month = Carbon::parse($run->period_month);
+
+            return \App\Models\SalaryRevision::whereIn('user_id', $payslips->pluck('user_id')->all())
+                ->where('type', 'Increment')
+                ->whereBetween('effective_from', [$month->copy()->startOfMonth()->toDateString(), $month->copy()->endOfMonth()->toDateString()])
+                ->orderBy('effective_from')
+                ->get(['user_id', 'previous_amount', 'new_amount', 'change_amount', 'effective_from', 'reason'])
+                ->map(fn ($r) => [
+                    'user_id'         => (int) $r->user_id,
+                    'previous_amount' => $r->previous_amount !== null ? (float) $r->previous_amount : null,
+                    'new_amount'      => (float) $r->new_amount,
+                    'change_amount'   => (float) $r->change_amount,
+                    'effective_from'  => $r->effective_from?->toDateString(),
+                    'reason'          => $r->reason,
+                ])
+                ->values()
+                ->all();
+        } catch (\Throwable $e) {
+            return [];
+        }
     }
 
     /**
