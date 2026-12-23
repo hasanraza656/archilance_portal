@@ -52,11 +52,15 @@ use Carbon\Carbon;
  *   Sick       · unrestricted during probation
  *              · may not run straight into annual
  *   Marriage   · 15 calendar days, once per employment; the rest goes to Unpaid
+ *              · only after 6 months of continuous service (joining date +
+ *                6 months; no joining date recorded = not held back)
  *   Maternity  · 3 months (90 calendar days) per birth. The first 2 months are
  *                paid; a third month may be taken unpaid. Coordinate with HR in
  *                advance. Female employees.
+ *              · only after 1 year of continuous service
  *   Paternity  · 1 week (7 calendar days) fully paid, per birth. Notify HR in
  *                advance where reasonably possible. Male employees.
+ *              · only after 1 year of continuous service
  *
  * Maternity and Paternity are administered SEPARATELY from Annual, Casual and
  * Sick — they draw on their own balances and never touch those.
@@ -94,12 +98,14 @@ class LeavePolicy
     public const ADDITIONAL_DAYS = 8;  // BIM Team only, separate pool
     public const SICK_DAYS       = 8;
     public const MARRIAGE_DAYS   = 15; // lifetime, not per cycle
+    public const MARRIAGE_MIN_SERVICE_MONTHS = 6; // Marriage Leave Eligibility Criteria (Dec 2026)
 
     // 3 months, expressed in calendar days so the maths never depends on which
     // months the leave happens to span (Feb–Apr and Jul–Sep must cost the same).
     public const MATERNITY_DAYS      = 90;
     public const MATERNITY_PAID_DAYS = 60; // first 2 months paid; the 3rd is unpaid
     public const PATERNITY_DAYS      = 7;  // 1 week, fully paid
+    public const PARENTAL_MIN_SERVICE_MONTHS = 12; // Maternity & Paternity Eligibility Criteria (Dec 2026)
 
     // ── Gender values (users.gender) ─────────────────────────────────────────
     public const GENDER_MALE   = 'male';
@@ -345,6 +351,41 @@ class LeavePolicy
         }
 
         return ($asOf ? $asOf->copy() : Carbon::today())->startOfDay()->lte($end);
+    }
+
+    /**
+     * Marriage Leave Eligibility Criteria: the employee must have completed
+     * six months of continuous service. Returns the first day Marriage Leave
+     * may start (joining date + 6 months), or null when no usable joining date
+     * is recorded — same "missing field never locks anyone out" stance as
+     * probationEndDate().
+     */
+    public function marriageEligibleFrom(): ?Carbon
+    {
+        return $this->eligibleAfterService(self::MARRIAGE_MIN_SERVICE_MONTHS);
+    }
+
+    /**
+     * Maternity / Paternity Eligibility Criteria: one year of continuous
+     * service. Same null-when-no-joining-date stance as marriageEligibleFrom().
+     */
+    public function parentalEligibleFrom(): ?Carbon
+    {
+        return $this->eligibleAfterService(self::PARENTAL_MIN_SERVICE_MONTHS);
+    }
+
+    /** Joining date + $months, or null when no usable joining date is recorded. */
+    private function eligibleAfterService(int $months): ?Carbon
+    {
+        if (empty($this->user->joining_date)) {
+            return null;
+        }
+
+        try {
+            return Carbon::parse($this->user->joining_date)->startOfDay()->addMonthsNoOverflow($months);
+        } catch (\Throwable $e) {
+            return null;
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -629,9 +670,17 @@ class LeavePolicy
                 $note      = 'Your Annual Leave quota renewed on ' . $cycleStart->toDateString() . ', but you took Annual Leave less than '
                     . self::ANNUAL_RENEWAL_WAIT_MONTHS . ' months before that. It can be used from '
                     . $waitUntil->toDateString() . ' (' . self::ANNUAL_RENEWAL_WAIT_MONTHS . ' months after your last Annual Leave).';
+            } elseif ($type === self::MARRIAGE && ($marriageFrom = $this->marriageEligibleFrom()) && $reference->copy()->startOfDay()->lt($marriageFrom)) {
+                $available = false;
+                $note      = 'Marriage Leave is available after ' . self::MARRIAGE_MIN_SERVICE_MONTHS
+                    . ' months of continuous service, from ' . $marriageFrom->toDateString() . '.';
             } elseif ($type === self::CASUAL && $onProbation) {
                 $note = 'During probation a maximum of ' . self::CASUAL_PROBATION_MAX
                     . ' casual days may be used (' . $this->casualUsedDuringProbation() . ' used so far).';
+            } elseif (in_array($type, [self::MATERNITY, self::PATERNITY], true) && ($parentalFrom = $this->parentalEligibleFrom()) && $reference->copy()->startOfDay()->lt($parentalFrom)) {
+                $available = false;
+                $note      = self::label($type) . ' Leave is available after one year of continuous service, from '
+                    . $parentalFrom->toDateString() . '.';
             } elseif ($type === self::MATERNITY) {
                 $note = 'The first ' . self::MATERNITY_PAID_DAYS . ' days are fully paid. '
                     . 'You may return to work after those, or extend to the full '
@@ -658,6 +707,14 @@ class LeavePolicy
             // without hard-coding the numbers. No pay logic is applied anywhere.
             if ($type === self::ANNUAL && !$excluded) {
                 $entitlement['eligible_from'] = $this->annualEligibleFrom($reference)?->toDateString();
+            }
+
+            if ($type === self::MARRIAGE && !$excluded) {
+                $entitlement['eligible_from'] = $this->marriageEligibleFrom()?->toDateString();
+            }
+
+            if (in_array($type, [self::MATERNITY, self::PATERNITY], true) && !$excluded) {
+                $entitlement['eligible_from'] = $this->parentalEligibleFrom()?->toDateString();
             }
 
             if ($type === self::MATERNITY) {
@@ -688,6 +745,8 @@ class LeavePolicy
                 'annual_renewal_wait_months' => self::ANNUAL_RENEWAL_WAIT_MONTHS,
                 'annual_counts_weekends'  => true,
                 'marriage_once_per_employment' => true,
+                'marriage_min_service_months'  => self::MARRIAGE_MIN_SERVICE_MONTHS,
+                'parental_min_service_months'  => self::PARENTAL_MIN_SERVICE_MONTHS,
             ],
         ];
     }
@@ -724,7 +783,7 @@ class LeavePolicy
             self::CASUAL     => $this->validateCasual($start, $end, $days, $excludeId),
             self::ADDITIONAL => $this->validateAdditional($start, $end, $days, $excludeId),
             self::SICK       => $this->validateSick($start, $end, $days, $excludeId),
-            self::MARRIAGE   => $this->validateMarriage($days, $excludeId),
+            self::MARRIAGE   => $this->validateMarriage($start, $days, $excludeId),
             self::MATERNITY  => $this->validateParentalLeave(self::MATERNITY, $start, $days, $excludeId),
             self::PATERNITY  => $this->validateParentalLeave(self::PATERNITY, $start, $days, $excludeId),
             self::UNPAID     => null, // uncapped fallback, no restrictions
@@ -902,8 +961,16 @@ class LeavePolicy
         return null;
     }
 
-    private function validateMarriage(int $days, ?int $excludeId): ?string
+    private function validateMarriage(Carbon $start, int $days, ?int $excludeId): ?string
     {
+        // Eligibility Criteria: six months of continuous service, checked
+        // against the leave's start date.
+        $eligibleFrom = $this->marriageEligibleFrom();
+        if ($eligibleFrom && $start->lt($eligibleFrom)) {
+            return 'Marriage Leave is available only after completing ' . self::MARRIAGE_MIN_SERVICE_MONTHS
+                . ' months of continuous service. You become eligible on ' . $eligibleFrom->toDateString() . '.';
+        }
+
         $used      = $this->usedFor(self::MARRIAGE, null, $excludeId);
         $remaining = max(0, self::MARRIAGE_DAYS - $used);
 
@@ -930,6 +997,14 @@ class LeavePolicy
         if (!$this->appliesToGender($type)) {
             return self::label($type) . ' Leave is not available for your recorded gender. '
                 . 'If this is wrong, please ask HR to correct it on your profile.';
+        }
+
+        // Eligibility Criteria: one year of continuous service, checked
+        // against the leave's start date.
+        $eligibleFrom = $this->parentalEligibleFrom();
+        if ($eligibleFrom && $start->lt($eligibleFrom)) {
+            return self::label($type) . ' Leave is available only after completing one (1) year of continuous service. '
+                . 'You become eligible on ' . $eligibleFrom->toDateString() . '.';
         }
 
         if ($message = $this->checkBalance($type, $days, $start, $excludeId)) {
